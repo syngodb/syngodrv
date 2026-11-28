@@ -3,6 +3,7 @@ package syngodrv
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"strings"
 	"testing"
@@ -145,5 +146,42 @@ func TestRefiningLeavesTheQueryAsItWas(t *testing.T) {
 	args[0] = syngo.Args{"min": 99}
 	if !text.asText || text.args[0]["min"] != 18 {
 		t.Errorf("a query written as text followed the arguments it was made from: %+v", text.args)
+	}
+}
+
+// A client whose connections are made by a function (Through) makes them by it and by nothing
+// else: the function is asked when a connection is needed, the address is not dialed, and what
+// the function fails with is a failure of the connection, said as one.
+func TestThroughMakesTheConnections(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	asked, failure := 0, errors.New("no way there")
+	// The address is one that nothing answers: were it dialed, the error would be another.
+	_, err := Connect(ctx, "syngodb://192.0.2.1:9", Login("somebody", "a password"), Through(func(context.Context) (net.Conn, error) {
+		asked++
+		return nil, failure
+	}))
+	if !errors.Is(err, ErrConnection) || !errors.Is(err, failure) {
+		t.Errorf("a client whose function fails says: %v", err)
+	}
+	if asked != 1 {
+		t.Errorf("the function was asked for a connection %d times", asked)
+	}
+
+	// What the function returns is spoken on, and is the client's to close.
+	near, far := net.Pipe()
+	go func() {
+		// Whoever is at the other end reads a little and leaves: no server is there.
+		buf := make([]byte, 64)
+		_, _ = far.Read(buf)
+		_ = far.Close()
+	}()
+	if client, err := Connect(ctx, "syngodb://192.0.2.1:9", Login("somebody", "a password"), Through(func(context.Context) (net.Conn, error) { return near, nil })); err == nil {
+		_ = client.Close()
+		t.Errorf("a client was made on a connection whose other end left")
+	}
+	// The client closed what it was given when the login failed: a write on it says so.
+	if _, err := near.Write([]byte("x")); err == nil {
+		t.Errorf("the connection the function returned was left open after a login that failed")
 	}
 }

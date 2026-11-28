@@ -280,7 +280,7 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 	}
 	buf := make([]byte, partSize)
 	for {
-		n, rerr := io.ReadFull(r, buf)
+		n, rerr := fill(r, buf)
 		if n > 0 {
 			req := cn.begin("")
 			req.Op, req.Part = wire.OpPart, buf[:n]
@@ -295,7 +295,7 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 				return did, nil
 			}
 		}
-		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+		if rerr == io.EOF {
 			break
 		}
 		if rerr != nil {
@@ -387,4 +387,19 @@ func (c *Client) BringBack(ctx context.Context, id uint64) error {
 // administrator's.
 func (c *Client) Discard(ctx context.Context, id uint64) error {
 	return c.call(ctx, "", false, func(req *wire.Request) { req.Op, req.KeptID = wire.OpDiscard, id }, nil)
+}
+
+// fill reads into buf until it is full or the reader says something, and returns how much it
+// read and what the reader said: io.EOF at its end. It is io.ReadFull without its one
+// disguise. ReadFull says io.ErrUnexpectedEOF of a last part that is short, and a reader that
+// was cut (a body of HTTP that ended before its length, a compressed file without its end)
+// says the same of itself: taken for one another, an upload that was cut would be ended as a
+// whole one.
+func fill(r io.Reader, buf []byte) (n int, err error) {
+	for n < len(buf) && err == nil {
+		var m int
+		m, err = r.Read(buf[n:])
+		n += m
+	}
+	return n, err
 }

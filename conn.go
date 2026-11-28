@@ -66,8 +66,14 @@ const (
 
 // dial makes a connection and logs in.
 func (c *Client) dial(ctx context.Context) (*conn, error) {
-	var d net.Dialer
-	nc, err := d.DialContext(ctx, c.addr.network, c.addr.address)
+	var nc net.Conn
+	var err error
+	if c.cfg.dial != nil {
+		nc, err = c.cfg.dial(ctx)
+	} else {
+		var d net.Dialer
+		nc, err = d.DialContext(ctx, c.addr.network, c.addr.address)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrConnection, err)
 	}

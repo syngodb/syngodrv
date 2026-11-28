@@ -115,6 +115,8 @@ func errorOf(e *wire.Error) error {
 type Option func(*config)
 
 type config struct {
+	// dial makes a connection, when the client does not dial its address itself: see Through.
+	dial           func(ctx context.Context) (net.Conn, error)
 	user, password string
 	hasLogin       bool
 	tls            *tls.Config
@@ -162,6 +164,14 @@ func Connections(n int) Option { return func(c *config) { c.pool = n } }
 
 // Program names the program to the server, for its log.
 func Program(name string) Option { return func(c *config) { c.program = name } }
+
+// Through has the connections of the client made by a function, in the place of dialing its
+// address: for a tunnel, for a proxy, or for a server that runs in the same process. The address
+// still says what is spoken over what the function returns: TLS, or not. The function is called
+// each time the client needs one more connection, and what it returns is the client's to close.
+func Through(dial func(ctx context.Context) (net.Conn, error)) Option {
+	return func(c *config) { c.dial = dial }
+}
 
 // address is where a server is, as the address a program gave says it.
 type address struct {
