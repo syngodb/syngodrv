@@ -553,3 +553,246 @@ func TestALongMessageIsAnnouncedBeforeItIsRead(t *testing.T) {
 		}
 	}
 }
+
+// A message its reader refuses when it is announced passes unread: Next returns its kind and
+// its number with ErrRefused once the whole of it has come, the reader has made no room for
+// it, and the message after it is read as if nothing had been. In one frame and in several,
+// and however the bytes arrive.
+func TestAMessageThatIsRefusedPassesAndTheNextIsRead(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 13))
+	for _, cut := range []int{1000, 4096, MaxFrame} {
+		sizes := []int{10, 500_000, 70, 3_000_000, 64<<10 + 1, 200, 1<<20 + 1, 5}
+		var conn bytes.Buffer
+		var sent [][]byte
+		for i, size := range sizes {
+			sent = append(sent, random(r, size))
+			if err := Send(&conn, cut, KindRequest, uint32(i+1), message(sent[i])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, src := range map[string]io.Reader{
+			"as it comes":                          bytes.NewReader(conn.Bytes()),
+			"half of what is asked":                iotest.HalfReader(bytes.NewReader(conn.Bytes())),
+			"with the error beside the last bytes": iotest.DataErrReader(bytes.NewReader(conn.Bytes())),
+			"a byte at a time":                     iotest.OneByteReader(bytes.NewReader(conn.Bytes())),
+		} {
+			reader := NewReader(src)
+			reader.Limits(MaxFrame, 8<<20)
+			reader.Over = 64 << 10
+			var told []int
+			reader.Announce = func(length int) error {
+				told = append(told, length)
+				return ErrRefused
+			}
+			awaited := 0
+			reader.Await = func(begun int) {
+				if begun > 0 {
+					awaited++
+				}
+			}
+			for i, want := range sent {
+				kind, number, got, err := reader.Next()
+				if len(want) > reader.Over {
+					if err != ErrRefused || kind != KindRequest || number != uint32(i+1) || got != nil {
+						t.Fatalf("frames of %d, %s: a message of %d bytes that was refused: kind %d, number %d, %d bytes, %v", cut, name, len(want), kind, number, len(got), err)
+					}
+					if reader.Midway() {
+						t.Fatalf("frames of %d, %s: after a message that passed the reader says it is in the middle of one", cut, name)
+					}
+					continue
+				}
+				if err != nil || kind != KindRequest || number != uint32(i+1) || !bytes.Equal(got, want) {
+					t.Fatalf("frames of %d, %s: the message of %d bytes after one that passed: kind %d, number %d, %d bytes, %v", cut, name, len(want), kind, number, len(got), err)
+				}
+			}
+			if _, _, _, err := reader.Next(); err != io.EOF {
+				t.Fatalf("frames of %d, %s: after the last message: %v", cut, name, err)
+			}
+			if len(told) != 4 {
+				t.Fatalf("frames of %d, %s: %d messages were announced, and 4 are longer than a reader holds of its own: %v", cut, name, len(told), told)
+			}
+			// What the reader holds is what the small messages took, and the room a frame's
+			// header is read in: never the megabytes that passed.
+			if held := reader.Held(); held > 2*reader.Over+passRoom {
+				t.Fatalf("frames of %d, %s: the reader holds %d bytes after messages it refused", cut, name, held)
+			}
+			if awaited == 0 {
+				t.Fatalf("frames of %d, %s: whoever gives a message its time was told nothing while one passed", cut, name)
+			}
+		}
+	}
+}
+
+// A message that is let pass is held to what was announced, like one that is read, and a
+// connection that ends in the middle of it is one that ended in the middle of a message.
+func TestAMessageThatPassesIsHeldToWhatWasAnnounced(t *testing.T) {
+	refusing := func(data []byte) (*Reader, error) {
+		reader := NewReader(bytes.NewReader(data))
+		reader.Limits(1500, 8<<20)
+		reader.Over = 100
+		reader.Announce = func(int) error { return ErrRefused }
+		_, _, _, err := reader.Next()
+		return reader, err
+	}
+	part := bytes.Repeat([]byte{'p'}, 400)
+	more := func(kind byte, number uint32, payload []byte) []byte {
+		f := frame(kind, number, payload)
+		f[4] |= 0x80
+		return f
+	}
+	for name, c := range map[string]struct {
+		data []byte
+		want error
+	}{
+		"as announced":                       {append(append(announced(KindRequest, 3, 800), more(KindRequest, 3, part)...), frame(KindRequest, 3, part)...), ErrRefused},
+		"more than announced":                {append(append(announced(KindRequest, 3, 700), more(KindRequest, 3, part)...), frame(KindRequest, 3, part)...), ErrFrame},
+		"less than announced":                {append(append(announced(KindRequest, 3, 900), more(KindRequest, 3, part)...), frame(KindRequest, 3, part)...), ErrFrame},
+		"a frame of another request":         {append(append(announced(KindRequest, 3, 800), more(KindRequest, 3, part)...), frame(KindRequest, 4, part)...), ErrFrame},
+		"a frame of another kind":            {append(append(announced(KindRequest, 3, 800), more(KindRequest, 3, part)...), frame(KindResponse, 3, part)...), ErrFrame},
+		"a frame that holds nothing":         {append(append(announced(KindRequest, 3, 800), more(KindRequest, 3, nil)...), frame(KindRequest, 3, part)...), ErrFrame},
+		"ended after the announcing":         {announced(KindRequest, 3, 800), io.ErrUnexpectedEOF},
+		"ended in the middle":                {append(announced(KindRequest, 3, 800), more(KindRequest, 3, part)[:200]...), io.ErrUnexpectedEOF},
+		"one frame, ended in it":             {frame(KindRequest, 3, part)[:300], io.ErrUnexpectedEOF},
+		"one frame, whole":                   {frame(KindRequest, 3, part), ErrRefused},
+		"one frame, with what follows":       {append(frame(KindRequest, 3, part), frame(KindRequest, 4, []byte("next"))...), ErrRefused},
+		"a frame longer than a frame may be": {append(append(announced(KindRequest, 3, 3000), more(KindRequest, 3, bytes.Repeat([]byte{'p'}, 2000))...), frame(KindRequest, 3, bytes.Repeat([]byte{'p'}, 1000))...), ErrTooLarge},
+		"a frame that asks to stop in it":    {append(append(announced(KindRequest, 3, 800), more(KindRequest, 3, part)...), frame(KindCancel, 3, nil)...), ErrFrame},
+		"more than announced, and going on":  {append(append(announced(KindRequest, 3, 700), more(KindRequest, 3, part)...), more(KindRequest, 3, part)...), ErrFrame},
+		"a frame between that holds nothing": {append(append(append(announced(KindRequest, 3, 800), more(KindRequest, 3, part)...), more(KindRequest, 3, nil)...), frame(KindRequest, 3, part)...), ErrFrame},
+		"a last frame that holds nothing":    {append(append(announced(KindRequest, 3, 400), more(KindRequest, 3, part)...), frame(KindRequest, 3, nil)...), ErrRefused},
+	} {
+		reader, err := refusing(c.data)
+		if err != c.want {
+			t.Errorf("%s: %v, and %v was expected", name, err, c.want)
+			continue
+		}
+		if name == "one frame, with what follows" {
+			reader.Announce = nil
+			if kind, number, got, err := reader.Next(); err != nil || kind != KindRequest || number != 4 || string(got) != "next" {
+				t.Errorf("%s: the message that follows: kind %d, number %d, %q, %v", name, kind, number, got, err)
+			}
+		}
+	}
+}
+
+// Whatever comes from a connection, a reader that refuses every message it is announced sees
+// what a reader that takes them sees, message for message: the same kinds and numbers, an
+// error wherever the other has one, and ErrRefused, with nothing handed out, exactly where the
+// other hands out a message that was announced. So a message that passes is held to every
+// rule a message that is read is held to, and leaves the reader where the other one stands.
+func FuzzRefusing(f *testing.F) {
+	f.Add(frame(KindRequest, 1, []byte("payload")), uint16(64), uint16(128), uint8(3))
+	f.Add(bytes.Join([][]byte{announced(KindRequest, 1, 7), frame(KindRequest|more, 1, []byte("pay")), frame(KindRequest, 1, []byte("load")), frame(KindRequest, 2, []byte("next"))}, nil), uint16(8), uint16(16), uint8(2))
+	f.Add(bytes.Join([][]byte{announced(KindRequest, 1, 9), frame(KindRequest|more, 1, []byte("pay")), frame(KindRequest, 1, []byte("load"))}, nil), uint16(8), uint16(16), uint8(0))
+	f.Add(bytes.Join([][]byte{announced(KindRequest, 1, 7), frame(KindRequest|more, 1, []byte("pay")), frame(KindRequest, 2, []byte("load"))}, nil), uint16(8), uint16(16), uint8(1))
+	f.Add(frame(KindCancel, 9, nil), uint16(1), uint16(1), uint8(0))
+	f.Fuzz(func(t *testing.T, conn []byte, frameLimit, messageLimit uint16, over uint8) {
+		taking := NewReader(bytes.NewReader(conn))
+		taking.Limits(int(frameLimit), int(messageLimit))
+		var readers []*Reader
+		for _, src := range []io.Reader{bytes.NewReader(conn), iotest.OneByteReader(bytes.NewReader(conn))} {
+			refusing := NewReader(src)
+			refusing.Limits(int(frameLimit), int(messageLimit))
+			refusing.Over = int(over)
+			refusing.Announce = func(int) error { return ErrRefused }
+			readers = append(readers, refusing)
+		}
+		for {
+			kind, number, payload, err := taking.Next()
+			for i, refusing := range readers {
+				kind2, number2, payload2, err2 := refusing.Next()
+				switch {
+				case err == nil && len(payload) > int(over):
+					if err2 != ErrRefused || kind2 != kind || number2 != number || payload2 != nil {
+						t.Fatalf("reader %d: a message of %d bytes (kind %d, number %d) that is refused: kind %d, number %d, %d bytes, %v", i, len(payload), kind, number, kind2, number2, len(payload2), err2)
+					}
+					if refusing.Midway() {
+						t.Fatalf("reader %d: in the middle of a message after one passed", i)
+					}
+				case err == nil:
+					if err2 != nil || kind2 != kind || number2 != number || !bytes.Equal(payload, payload2) {
+						t.Fatalf("reader %d: a message of %d bytes that is not announced: kind %d, number %d, %d bytes, %v", i, len(payload), kind2, number2, len(payload2), err2)
+					}
+				default:
+					if err2 == nil || err2 == ErrRefused {
+						t.Fatalf("reader %d: where a reader that takes its messages fails (%v), one that refuses them says %v", i, err, err2)
+					}
+				}
+				if refusing.Held() > 2*int(messageLimit)+2*MaxFrame {
+					t.Fatalf("reader %d holds %d bytes", i, refusing.Held())
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+}
+
+// stalling hands out what it holds and then says, once, that the time to wait is over, as a
+// connection does that was told to wait no longer.
+type stalling struct {
+	data    []byte
+	stalled bool
+}
+
+var errStalled = errors.New("the time to wait is over")
+
+func (s *stalling) Read(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		s.stalled = true
+		return 0, errStalled
+	}
+	n := copy(p, s.data)
+	s.data = s.data[n:]
+	return n, nil
+}
+
+// A message that stops arriving while it passes leaves the reader in the middle of a message,
+// in one frame as in several: whoever reads the connection must not take the rest of it, when
+// it comes, for the beginning of the next message.
+func TestAMessageThatStallsWhileItPassesIsInTheMiddle(t *testing.T) {
+	part := bytes.Repeat([]byte{'p'}, 400)
+	for name, data := range map[string][]byte{
+		"one frame":      frame(KindRequest, 3, part)[:HeaderSize+150],
+		"several frames": append(announced(KindRequest, 3, 800), frame(KindRequest|more, 3, part)[:HeaderSize+150]...),
+	} {
+		reader := NewReader(&stalling{data: data})
+		reader.Limits(MaxFrame, 8<<20)
+		reader.Over = 100
+		reader.Announce = func(int) error { return ErrRefused }
+		_, _, _, err := reader.Next()
+		if err != errStalled || !reader.Midway() {
+			t.Errorf("%s: %v, and in the middle of a message: %v", name, err, reader.Midway())
+		}
+	}
+}
+
+// While a message passes, whoever gives a message its time is told before every read how far
+// the message has come: also inside a frame, where nothing else would tell. A sender that
+// stalls in the middle of a megabyte is then held to the time a megabyte has.
+func TestTheTimeOfAMessageIsToldWhileItPasses(t *testing.T) {
+	payload := bytes.Repeat([]byte{'p'}, 200<<10)
+	for name, data := range map[string][]byte{
+		"one frame":      frame(KindRequest, 3, payload),
+		"several frames": append(announced(KindRequest, 3, len(payload)), frame(KindRequest, 3, payload)...),
+	} {
+		reader := NewReader(iotest.HalfReader(bytes.NewReader(data)))
+		reader.Limits(MaxFrame, 8<<20)
+		reader.Over = 100
+		reader.Announce = func(int) error { return ErrRefused }
+		furthest, told := 0, 0
+		reader.Await = func(begun int) {
+			if begun < furthest {
+				t.Errorf("%s: told %d bytes after %d", name, begun, furthest)
+			}
+			furthest, told = begun, told+1
+		}
+		if _, _, _, err := reader.Next(); err != ErrRefused {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if furthest < len(payload)-2*passRoom || told < 4 {
+			t.Errorf("%s: told %d times, the last at %d bytes of %d", name, told, furthest, len(payload))
+		}
+	}
+}

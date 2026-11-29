@@ -87,6 +87,13 @@ Everything travels in frames. A frame is a header of 9 bytes and a payload:
   it accepts is refused there, and a server that has no room for a large request leaves it in
   the network until it has. The frames that follow hold exactly what was announced: more, or
   less, is not a message.
+- **A request that is announced and not taken is answered once it has passed.** When the user
+  may not send a request so long, or no room came for it in time, the server reads the frames
+  of the message, keeps none of them, and then answers with the reason (`TOO_LARGE`, `BUSY`):
+  the session goes on, and nothing was done. It does not answer before the whole message has
+  come: a client that is cut off while it still sends never reads what it was told. The
+  message has as long to pass as a session may stay silent, and its frames are held to what
+  was announced: a session that sends less, more, or too slowly is closed.
 - **Request numbers** are chosen by the client, each greater than the one before. An answer
   carries the number of its request.
 - A frame that is not one of these, or that comes out of turn, ends the session.
@@ -96,8 +103,8 @@ Everything travels in frames. A frame is a header of 9 bytes and a payload:
 1. The client sends `Hello`: the versions of the protocol it speaks, who it is (for the log), and
    a user and password unless its certificate is its identity.
 2. The server answers `Welcome`: the version both will speak, the role of the session, and the
-   limits the client must keep to (frame, message, idle time, open answers). Or it answers an
-   error and closes.
+   limits the client must keep to (frame, message, idle time, open answers, and the length of
+   a request when the role allows less than a message). Or it answers an error and closes.
 3. Requests and answers follow, one at a time.
 
 - **The role is read at every request**, a `Commit` included. A user whose role changes loses
@@ -281,7 +288,12 @@ beyond one is answered `TOO_LARGE`, with nothing done and the session kept:
   (`syngo.MaxCondDepth`): a program cannot make a condition that cannot travel, and an
   embedded database refuses the same ones.
 - **A user who may only read** sends no request longer than those lists and a megabyte (9 MiB
-  with the defaults): a longer one is refused when it is announced.
+  with the defaults). `Welcome` says so to such a user (`max_request`), and this driver
+  refuses a longer request itself, with the reason, without sending it. The server holds
+  every request to the role its user has at that moment, whatever the welcome said: a longer
+  request that is sent all the same passes unread and is answered `TOO_LARGE`. Since the
+  role may have changed after the welcome, this driver refuses by the welcome of a new
+  connection only, and tries the request on one when the connection it had waited in the pool.
 
 **What a server may make a client wait for, and what it ends.** All of these are settings of
 the server, and a client needs to know only what it is told:
@@ -295,7 +307,8 @@ the server, and a client needs to know only what it is told:
   Nothing is asked for the documents of a collection of small ones, however many requests
   come at once; an answer larger than 64 KiB waits for its own room, whatever it is made of.
   The client sees a request that takes longer. A request that finds no room for as long as a
-  session may stay silent is answered `BUSY`, with nothing done: it is sent again later.
+  session may stay silent is answered `BUSY`, with nothing done, on a session that goes on:
+  this driver sends it again, for as long as the program's context lasts.
 - **A rate.** A user who makes more requests a second than it may is answered `BUSY` with the
   time to wait, and nothing is done. This driver waits that long and sends the request again.
 - **A full server** answers the hello with `BUSY` and closes the connection.

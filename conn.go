@@ -55,6 +55,9 @@ type conn struct {
 	small int
 	// epoch says which of the client's passwords the connection logged in with.
 	epoch uint64
+	// held says a transaction holds the connection: what is asked on it can be asked on no
+	// other.
+	held bool
 }
 
 // keepOut is the most memory a connection holds on to for its requests once they are small
@@ -147,6 +150,34 @@ var (
 	errUnanswered = errors.New("no answer came")
 )
 
+// byOldWelcome is a refusal the driver made itself, by the welcome of a connection that waited
+// in the pool. Nothing was sent, and the connection is as good as before. It reads as the
+// refusal it holds.
+type byOldWelcome struct{ error }
+
+func (e byOldWelcome) Unwrap() error { return e.error }
+
+// putOffError is the error of a request that the server put off (it had no room, or its user
+// asked too fast) until the program's own time ended: the error it would have been, with what
+// the server last said. A program that only sees its context end would not know why.
+type putOffError struct {
+	error
+	said string
+}
+
+func (e putOffError) Error() string {
+	return e.error.Error() + " (the server put the request off: " + e.said + ")"
+}
+
+func (e putOffError) Unwrap() error { return e.error }
+
+// unsent says the request did not reach the server, and may be tried on a new connection: the
+// one it was on failed, or its welcome is too old to refuse by.
+func unsent(err error) bool {
+	var old byOldWelcome
+	return errors.Is(err, errUnsent) || errors.As(err, &old)
+}
+
 // exchange sends the request that is in req and reads its answer into resp. An error of the
 // server is returned as the error it stands for; see errUnsent and errUnanswered for the others.
 //
@@ -167,9 +198,15 @@ func (cn *conn) exchanged(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// putOff is what the server last said when it put the request off.
+	putOff := ""
 	for {
 		err := cn.once(ctx)
 		if err != nil {
+			if putOff != "" && ctx.Err() != nil {
+				// The program's own time ended on a request the server had put off.
+				return putOffError{err, putOff}
+			}
 			return err
 		}
 		if cn.resp.Result != wire.ResultError {
@@ -179,12 +216,13 @@ func (cn *conn) exchanged(ctx context.Context) error {
 		switch e.Code {
 		case wire.CodeBusy:
 			// The server asks for a moment: it gets it, and the request is sent again.
+			putOff = e.Message
 			wait := time.NewTimer(time.Duration(max(e.WaitMS, 1)) * time.Millisecond)
 			select {
 			case <-wait.C:
 			case <-ctx.Done():
 				wait.Stop()
-				return ctx.Err()
+				return putOffError{ctx.Err(), putOff}
 			}
 			continue
 		case wire.CodeCancelled:
@@ -209,12 +247,30 @@ func (cn *conn) once(ctx context.Context) error {
 		}
 		cn.req.Timeout = uint32(min(left/time.Millisecond+1, 1<<31))
 	}
-	cn.number++
-	number := cn.number
 	cn.out = cn.req.Append(wire.Begin(cn.out))
 	if uint64(len(cn.out)-wire.HeaderSize) > cn.welcome.MaxMessage {
 		return fmt.Errorf("%w: the request takes %d bytes, and the server takes %d in one", syngo.ErrTooLarge, len(cn.out)-wire.HeaderSize, cn.welcome.MaxMessage)
 	}
+	if most := cn.welcome.MaxRequest; most != 0 && uint64(len(cn.out)-wire.HeaderSize) > most {
+		// The welcome said that the user of this session sends no request so long: it is
+		// refused here, with the reason, and megabytes that the server would let pass unread
+		// are not sent. The server reads the role again at every request, and a user may have
+		// been given another since the welcome: a connection that waited in the pool is not
+		// believed, and the request is tried on a new one, whose welcome is of this moment.
+		//
+		// A connection that a transaction holds can be given up for no other: there the
+		// request is sent, and the server, which knows the role of this moment, answers it.
+		refused := fmt.Errorf("%w: the request takes %d bytes, and a user who may only read sends no request longer than %d", syngo.ErrTooLarge, len(cn.out)-wire.HeaderSize, most)
+		switch {
+		case cn.held:
+		case !cn.fresh:
+			return byOldWelcome{refused}
+		default:
+			return refused
+		}
+	}
+	cn.number++
+	number := cn.number
 	// When the program's context ends before the answer comes, the server is asked to stop.
 	var unwatch func() bool
 	if ctx.Done() != nil {

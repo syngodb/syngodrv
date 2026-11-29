@@ -54,6 +54,11 @@ message Welcome {
   uint64 max_message = 5;    // bytes of one message, over all its frames
   uint32 idle_seconds = 6;   // a session silent for longer is closed; a Ping is not silence
   uint32 max_cursors = 7;    // answers that may be open at once on the session
+  // Bytes of one request of this user, with the role above, when that is less than
+  // max_message: a user who may only read sends no long request. Not set, it is max_message.
+  // Like the role it is for the client to know, and the server holds every request to what
+  // the user may at that moment.
+  uint64 max_request = 8;
 }
 
 enum Role {

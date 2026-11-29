@@ -208,7 +208,7 @@ func (db *DB) beginOn(ctx context.Context, cn *conn, readOnly, again bool) (*Tx,
 	}
 	fill()
 	err := cn.exchange(ctx)
-	if err != nil && pooled && !cn.fresh && (errors.Is(err, errUnsent) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && pooled && !cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
 		// A connection that died in the pool. A transaction that began and was never heard of
 		// again ends with its connection: beginning another is safe.
 		if cn, err = c.again(ctx, cn); err != nil {
@@ -221,6 +221,7 @@ func (db *DB) beginOn(ctx context.Context, cn *conn, readOnly, again bool) (*Tx,
 		c.give(cn)
 		return nil, lost(err, true)
 	}
+	cn.held = true
 	return &Tx{db: db, cn: cn, readOnly: readOnly}, nil
 }
 
@@ -294,6 +295,7 @@ func (tx *Tx) call(ctx context.Context, fill func(req *wire.Request), read func(
 func (tx *Tx) release() {
 	if cn := tx.cn; cn != nil {
 		tx.cn = nil
+		cn.held = false
 		tx.db.client.give(cn)
 	}
 }

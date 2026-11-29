@@ -230,7 +230,7 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 		return p.cn.exchange(ctx)
 	}
 	err = send()
-	if err != nil && p.own && !p.cn.fresh && (errors.Is(err, errUnsent) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && p.own && !p.cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
 		// A connection that died in the pool: a query changes nothing, and is asked again.
 		if p.cn, err = q.c.db.client.again(ctx, p.cn); err != nil {
 			return nil, nil, nil, err

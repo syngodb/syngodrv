@@ -1878,6 +1878,10 @@ type Welcome struct {
 	MaxMessage    uint64
 	IdleSeconds   uint32
 	MaxCursors    uint32
+	// MaxRequest is the most one request of the session's user may hold, with the role the
+	// user has at the welcome, when that is less than MaxMessage: a user who may only read
+	// sends no long request. Zero says MaxMessage.
+	MaxRequest uint64
 }
 
 // Append appends the message to b.
@@ -1949,7 +1953,8 @@ func (m *Welcome) Append(b []byte) []byte {
 	b = putUint(b, 4, uint64(m.MaxFrame))
 	b = putUint(b, 5, m.MaxMessage)
 	b = putUint(b, 6, uint64(m.IdleSeconds))
-	return putUint(b, 7, uint64(m.MaxCursors))
+	b = putUint(b, 7, uint64(m.MaxCursors))
+	return putUint(b, 8, m.MaxRequest)
 }
 
 // Decode reads the message from b and reports whether b is one.
@@ -1976,6 +1981,8 @@ func (m *Welcome) Decode(b []byte) bool {
 			m.IdleSeconds = d.u32(how)
 		case 7:
 			m.MaxCursors = d.u32(how)
+		case 8:
+			m.MaxRequest = d.uint(how)
 		default:
 			d.skip(how)
 		}

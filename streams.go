@@ -59,7 +59,7 @@ func (c *Client) download(ctx context.Context, database string, op wire.Op, w io
 		return cn.exchange(ctx)
 	}
 	err = send()
-	if err != nil && !cn.fresh && (errors.Is(err, errUnsent) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && !cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
 		// A connection that died in the pool: nothing was changed, and it is asked again.
 		if cn, err = c.again(ctx, cn); err != nil {
 			return err
@@ -235,7 +235,7 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 	}
 	begin(cn.begin(""))
 	err = cn.exchange(ctx)
-	if err != nil && !cn.fresh && (errors.Is(err, errUnsent) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && !cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
 		// A connection that waited in the pool and is dead. The beginning of an upload is
 		// begun again on a new one: what the dead one began, if the server heard of it at all,
 		// ended with its session.

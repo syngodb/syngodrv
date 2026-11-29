@@ -423,6 +423,7 @@ func (c *Client) again(ctx context.Context, failed *conn) (*conn, error) {
 
 // give puts a connection back in the pool, or closes it when it is of no further use.
 func (c *Client) give(cn *conn) {
+	cn.held = false
 	if cn.broken {
 		_ = cn.nc.Close()
 		<-c.slots
@@ -487,7 +488,7 @@ func (c *Client) do(ctx context.Context, database string, safe bool, fill func(r
 	}
 	fill(cn.begin(database))
 	err = cn.exchange(ctx)
-	if err != nil && !cn.fresh && (errors.Is(err, errUnsent) || (safe && errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && !cn.fresh && (unsent(err) || (safe && errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
 		// A connection that waited in the pool and is dead: the request never reached the
 		// server, or asked for nothing that could have been done twice. Once more, on a new one.
 		if cn, err = c.again(ctx, cn); err != nil {
@@ -527,6 +528,10 @@ func lost(err error, safe bool) error {
 // unwrapped is what an error of a connection wraps: the cause, without the word of this package
 // that says at which moment it struck.
 func unwrapped(err error) error {
+	var off putOffError
+	if errors.As(err, &off) {
+		return putOffError{unwrapped(off.error), off.said}
+	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		if causes := joined.Unwrap(); len(causes) == 2 {
 			return causes[1]

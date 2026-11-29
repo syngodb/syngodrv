@@ -50,6 +50,12 @@ var (
 	ErrFrame = errors.New("wire: not a frame of the protocol")
 	// ErrTooLarge is returned for a message larger than the session allows.
 	ErrTooLarge = errors.New("wire: a message larger than the session allows")
+	// ErrRefused is what Announce returns for a message its reader will not take and whose
+	// sender is to be told why. The message is then read as it comes and thrown away, in a
+	// small room that holds nothing, and Next returns its kind and its number with ErrRefused
+	// once it has passed: the connection is of use afterwards, and the next message is read
+	// from it. A sender that is cut off in the middle of what it sends reads no answer.
+	ErrRefused = errors.New("wire: a message its reader refused")
 )
 
 // Reader reads the messages of a connection, each put together from its frames.
@@ -68,6 +74,8 @@ type Reader struct {
 	// announced how long the frame that began it said the whole message is.
 	midway    bool
 	announced uint64
+	// dropped is how much of a message that was refused has passed: see ErrRefused.
+	dropped int
 	// side is the header of a frame that Header is reading, or read part of: sided bytes of it.
 	side  [HeaderSize]byte
 	sided int
@@ -76,7 +84,8 @@ type Reader struct {
 	// soon as its length is known and before the message itself is read: for a message in one
 	// frame, when the header of the frame is read; for a message in several, when the frame
 	// that announces it is. It is for whoever must have room for a large message before it
-	// takes it: Announce may wait. An error it returns is the error of Next.
+	// takes it: Announce may wait. An error it returns is the error of Next: after ErrRefused
+	// the connection goes on, after any other it is of no further use.
 	Announce func(length int) error
 	Over     int
 
@@ -129,7 +138,8 @@ func (r *Reader) Midway() bool { return r.midway }
 // copies it.
 //
 // An error is the connection's (io.EOF when the peer closed it between two messages), ErrFrame
-// or ErrTooLarge. After any of them the connection is of no further use.
+// or ErrTooLarge: after any of them the connection is of no further use. Or it is what
+// Announce returned: after ErrRefused the message has passed, and the next is read.
 func (r *Reader) Next() (kind byte, number uint32, payload []byte, err error) {
 	if r.sided > 0 {
 		// Header read the beginning of a frame's header and was sent away: those bytes go back
@@ -184,6 +194,11 @@ func (r *Reader) Next() (kind byte, number uint32, payload []byte, err error) {
 	}
 	if r.Announce != nil && int(announced) > r.Over {
 		if err := r.Announce(int(announced)); err != nil {
+			if err == ErrRefused {
+				if gone := r.drop(kind, number, announced); gone != nil {
+					return 0, 0, nil, gone
+				}
+			}
 			// With the kind and the number of the message, for whoever answers it all the same.
 			return kind, number, nil, err
 		}
@@ -291,6 +306,17 @@ func (r *Reader) one() (kind byte, number uint32, payload []byte, last bool, err
 		}
 		if r.Announce != nil && int(size) > r.Over {
 			if err = r.Announce(int(size)); err != nil {
+				if err == ErrRefused {
+					// The frame passes unread, its header first. The reader is in the middle
+					// of a message until it has: one that is cut there, or that does not come
+					// in time, leaves a connection of no further use.
+					r.from += HeaderSize
+					r.midway, r.dropped = true, 0
+					if gone := r.pass(int(size)); gone != nil {
+						return 0, 0, nil, false, gone
+					}
+					r.midway, r.dropped = false, 0
+				}
 				return kind, number, nil, false, err
 			}
 		}
@@ -335,7 +361,7 @@ func (r *Reader) fill(n int) error {
 			if r.midway {
 				// The frame that announced the message was read, whatever came of it since: a
 				// message that is announced has begun.
-				begun += AnnounceSize + len(r.whole)
+				begun += AnnounceSize + len(r.whole) + r.dropped
 			}
 			r.Await(begun)
 		}
@@ -344,6 +370,79 @@ func (r *Reader) fill(n int) error {
 		if err != nil && r.to-r.from < n {
 			if err == io.EOF && r.to > r.from {
 				// The connection ended in the middle of something.
+				err = io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// passRoom is the room a message that was refused passes through.
+const passRoom = 32 << 10
+
+// drop reads the frames of a message that was announced and refused, and keeps none of them.
+// They are held to what frames of a message are held to: a peer whose message is not wanted
+// speaks the protocol all the same.
+func (r *Reader) drop(kind byte, number uint32, announced uint64) error {
+	r.whole = r.whole[:0]
+	r.midway, r.dropped = true, 0
+	for last := false; !last; {
+		if r.from == r.to {
+			r.from, r.to = 0, 0
+		}
+		if err := r.fill(HeaderSize); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		header := r.buf[r.from : r.from+HeaderSize]
+		size := binary.BigEndian.Uint32(header)
+		k, n := header[4]&^more, binary.BigEndian.Uint32(header[5:])
+		last = header[4]&more == 0
+		r.from += HeaderSize
+		switch {
+		case size > MaxFrame:
+			return ErrFrame
+		case size > uint32(r.frame):
+			return ErrTooLarge
+		case k != kind || n != number || (size == 0 && !last) || uint64(r.dropped)+uint64(size) > announced:
+			return ErrFrame
+		}
+		if err := r.pass(int(size)); err != nil {
+			return err
+		}
+	}
+	if uint64(r.dropped) != announced {
+		return ErrFrame
+	}
+	r.midway, r.dropped = false, 0
+	return nil
+}
+
+// pass reads n bytes and keeps none: what was read ahead first, then from the connection, into
+// a small room that is let go at once and never further than the n bytes go.
+func (r *Reader) pass(n int) error {
+	var room []byte
+	for n > 0 {
+		if have := r.to - r.from; have > 0 {
+			took := min(have, n)
+			r.from, r.dropped, n = r.from+took, r.dropped+took, n-took
+			continue
+		}
+		if room == nil {
+			if room = r.buf[:cap(r.buf)]; len(room) < passRoom {
+				room = make([]byte, passRoom)
+			}
+		}
+		if r.Await != nil {
+			r.Await(HeaderSize + AnnounceSize + r.dropped)
+		}
+		got, err := r.src.Read(room[:min(len(room), n)])
+		r.dropped, n = r.dropped+got, n-got
+		if err != nil && n > 0 {
+			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
 			return err
