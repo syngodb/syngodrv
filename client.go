@@ -104,7 +104,8 @@ func errorOf(e *wire.Error) error {
 	case wire.CodePassphrase:
 		of = ErrPassphrase
 	case wire.CodeBusy:
-		// Only a login is answered so for good: the server had no turn left for it.
+		// Only a login is answered so for good, and only once the caller's time has ended:
+		// until then it is asked again (see dial). The server had no turn for it.
 		of = ErrConnection
 	}
 	return &ServerError{Message: e.Message, of: of}

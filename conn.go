@@ -67,8 +67,48 @@ const (
 	patience = 32
 )
 
-// dial makes a connection and logs in.
+// notYet is the answer of a server that has no turn for a login at this moment: it is
+// checking the logins of others, or logins from the address of this program have failed
+// lately, and the server makes the logins of such an address wait one after the other. It is
+// no refusal of the name or of the password.
+type notYet struct{ error }
+
+func (e notYet) Unwrap() error { return e.error }
+
+// dial makes a connection and logs in. A server that has no turn for the login yet is asked
+// again, a little later each time, for as long as the caller has: a request the server puts
+// off is sent again in the same way (see roundTrip), and a program that opens many
+// connections at once, or shares its address with one that guesses passwords, is not failed
+// for it. A name or a password that is wrong is refused at once, as before.
 func (c *Client) dial(ctx context.Context) (*conn, error) {
+	// Without a time of its own, the caller is given the moment a connection is given to
+	// reach its welcome.
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	wait := 50 * time.Millisecond
+	for {
+		cn, err := c.dialOnce(ctx)
+		var later notYet
+		if !errors.As(err, &later) {
+			return cn, err
+		}
+		pause := time.NewTimer(wait)
+		select {
+		case <-pause.C:
+		case <-ctx.Done():
+			pause.Stop()
+			// Still not let in when the caller's time ended: what the server said last.
+			return nil, later.error
+		}
+		wait = min(wait*2, time.Second)
+	}
+}
+
+// dialOnce makes a connection and logs in, once.
+func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 	var nc net.Conn
 	var err error
 	if c.cfg.dial != nil {
@@ -122,6 +162,9 @@ func (c *Client) dial(ctx context.Context) (*conn, error) {
 		_ = nc.Close()
 		if !cn.resp.Decode(payload) || cn.resp.Result != wire.ResultError {
 			return nil, fmt.Errorf("%w: the server answered the hello with something else than a welcome", ErrProtocol)
+		}
+		if cn.resp.Error.Code == wire.CodeBusy {
+			return nil, notYet{errorOf(&cn.resp.Error)}
 		}
 		return nil, errorOf(&cn.resp.Error)
 	default:
