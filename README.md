@@ -21,5 +21,6 @@ nothing else.
 
 | | |
 | --- | --- |
+| [doc/manual](doc/manual/README.md) | the manual: connecting, documents, queries, SyngoQL, transactions, administration |
 | [doc/protocol.md](doc/protocol.md) | the protocol the driver and the server speak |
 | [wire/syngo.proto](wire/syngo.proto) | its messages |

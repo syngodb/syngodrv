@@ -543,7 +543,10 @@ func unwrapped(err error) error {
 
 // Databases lists the names of the databases of the server, in order.
 func (c *Client) Databases(ctx context.Context) (names []string, err error) {
-	err = c.call(ctx, "", true, func(req *wire.Request) { req.Op = wire.OpDatabases }, func(resp *wire.Response) {
+	// A connection writes every request over the one it sent last, and what a request does not
+	// say stays as the one before said it. Without the word here, the names asked for after
+	// DatabaseList were asked for as that list, which holds none.
+	err = c.call(ctx, "", true, func(req *wire.Request) { req.Op, req.Details = wire.OpDatabases, false }, func(resp *wire.Response) {
 		names = append([]string(nil), resp.Names...)
 	})
 	return names, err
