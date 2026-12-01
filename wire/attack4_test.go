@@ -78,7 +78,7 @@ func TestAttackHeldTheReaderAsksOnceAndBeforeItTakes(t *testing.T) {
 		}
 		payload := random(rng, size)
 		var stream bytes.Buffer
-		if err := Send(&stream, 1+rng.IntN(64<<10), KindRequest, uint32(round+1), message(payload)); err != nil {
+		if err := Send(&stream, 1+rng.IntN(64<<10), KindRequest, uint64(round+1), message(payload)); err != nil {
 			t.Fatal(err)
 		}
 		src := &attack4Pieces{}
@@ -98,7 +98,7 @@ func TestAttackHeldTheReaderAsksOnceAndBeforeItTakes(t *testing.T) {
 			return nil
 		}
 		kind, number, got, err := r.Next()
-		if err != nil || kind != KindRequest || number != uint32(round+1) || !bytes.Equal(got, payload) {
+		if err != nil || kind != KindRequest || number != uint64(round+1) || !bytes.Equal(got, payload) {
 			t.Fatalf("round %d: a message of %d bytes: kind %d, number %d, %d bytes, %v", round, size, kind, number, len(got), err)
 		}
 		want := 0

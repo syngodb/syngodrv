@@ -57,11 +57,15 @@ var (
 	ErrNoIdentity = errors.New("syngodrv: no identity of that name")
 )
 
-// ServerError is an error only a server reports: what it said, and which of the errors above it
-// is.
+// ServerError is an error only a server reports: what it said, which of the errors above it
+// is, and the number of its code in the protocol.
 type ServerError struct {
 	Message string
-	of      error
+	// Code is the number the protocol gives the error (the constants Code... of package
+	// wire). A server of a later release may say a code this driver has no name for: the
+	// error is then ErrServer, and the number is what tells it from another.
+	Code uint32
+	of   error
 }
 
 // Error is what the server said.
@@ -108,7 +112,7 @@ func errorOf(e *wire.Error) error {
 		// until then it is asked again (see dial). The server had no turn for it.
 		of = ErrConnection
 	}
-	return &ServerError{Message: e.Message, of: of}
+	return &ServerError{Message: e.Message, Code: e.Code, of: of}
 }
 
 // Option configures a client at Connect, or a database handle at Open. Both open well with a

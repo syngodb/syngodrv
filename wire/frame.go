@@ -13,8 +13,10 @@ import (
 
 // HeaderSize is the size of the header of a frame: the length of its payload (4 bytes, big
 // endian), its kind with the flag that says the message goes on (1 byte), and the number of the
-// request it belongs to (4 bytes, big endian).
-const HeaderSize = 9
+// request it belongs to (8 bytes, big endian). The number is as wide as it is so that a
+// connection never runs out of numbers: with four bytes one that served fifty thousand
+// requests a second had used them in a day.
+const HeaderSize = 13
 
 // The kinds of frame.
 const (
@@ -140,7 +142,7 @@ func (r *Reader) Midway() bool { return r.midway }
 // An error is the connection's (io.EOF when the peer closed it between two messages), ErrFrame
 // or ErrTooLarge: after any of them the connection is of no further use. Or it is what
 // Announce returned: after ErrRefused the message has passed, and the next is read.
-func (r *Reader) Next() (kind byte, number uint32, payload []byte, err error) {
+func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 	if r.sided > 0 {
 		// Header read the beginning of a frame's header and was sent away: those bytes go back
 		// in front of what follows them.
@@ -207,7 +209,7 @@ func (r *Reader) Next() (kind byte, number uint32, payload []byte, err error) {
 	r.midway = true
 	for !last {
 		var k byte
-		var n uint32
+		var n uint64
 		if k, n, payload, last, err = r.one(); err != nil {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
@@ -239,7 +241,7 @@ func (r *Reader) Next() (kind byte, number uint32, payload []byte, err error) {
 //
 // An error is the connection's. When the connection was told to wait no longer, Header and Next
 // can be called again, and go on where this call stood.
-func (r *Reader) Header() (kind byte, number uint32, size uint32, err error) {
+func (r *Reader) Header() (kind byte, number uint64, size uint32, err error) {
 	for r.sided < HeaderSize {
 		// What was read ahead with the last message comes first: it is taken where it lies.
 		if r.from < r.to {
@@ -258,7 +260,7 @@ func (r *Reader) Header() (kind byte, number uint32, size uint32, err error) {
 	}
 	r.sided = 0
 	size = binary.BigEndian.Uint32(r.side[:])
-	kind, number = r.side[4]&^more, binary.BigEndian.Uint32(r.side[5:])
+	kind, number = r.side[4]&^more, binary.BigEndian.Uint64(r.side[5:])
 	if kind < KindHello || kind > KindCancel || (kind == KindCancel && (size != 0 || r.side[4]&more != 0)) {
 		return 0, 0, 0, ErrFrame
 	}
@@ -266,7 +268,7 @@ func (r *Reader) Header() (kind byte, number uint32, size uint32, err error) {
 }
 
 // one reads one frame.
-func (r *Reader) one() (kind byte, number uint32, payload []byte, last bool, err error) {
+func (r *Reader) one() (kind byte, number uint64, payload []byte, last bool, err error) {
 	if r.from == r.to {
 		// Nothing was read ahead: the next frame is read into the beginning of the room, with
 		// all of it to arrive in. Left where the last one ended, a frame that arrives whole
@@ -279,7 +281,7 @@ func (r *Reader) one() (kind byte, number uint32, payload []byte, last bool, err
 	header := r.buf[r.from : r.from+HeaderSize]
 	size := binary.BigEndian.Uint32(header)
 	kind, last = header[4]&^more, header[4]&more == 0
-	number = binary.BigEndian.Uint32(header[5:])
+	number = binary.BigEndian.Uint64(header[5:])
 	if kind < KindHello || kind > KindCancel || (kind == KindCancel && (size != 0 || !last)) {
 		return 0, 0, nil, false, ErrFrame
 	}
@@ -384,7 +386,7 @@ const passRoom = 32 << 10
 // drop reads the frames of a message that was announced and refused, and keeps none of them.
 // They are held to what frames of a message are held to: a peer whose message is not wanted
 // speaks the protocol all the same.
-func (r *Reader) drop(kind byte, number uint32, announced uint64) error {
+func (r *Reader) drop(kind byte, number uint64, announced uint64) error {
 	r.whole = r.whole[:0]
 	r.midway, r.dropped = true, 0
 	for last := false; !last; {
@@ -399,7 +401,7 @@ func (r *Reader) drop(kind byte, number uint32, announced uint64) error {
 		}
 		header := r.buf[r.from : r.from+HeaderSize]
 		size := binary.BigEndian.Uint32(header)
-		k, n := header[4]&^more, binary.BigEndian.Uint32(header[5:])
+		k, n := header[4]&^more, binary.BigEndian.Uint64(header[5:])
 		last = header[4]&more == 0
 		r.from += HeaderSize
 		switch {
@@ -454,7 +456,8 @@ func (r *Reader) pass(n int) error {
 // Begin returns buf emptied, with room for the header of a frame: the message is appended after
 // it and handed to Send.
 func Begin(buf []byte) []byte {
-	return append(buf[:0], 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	var header [HeaderSize]byte
+	return append(buf[:0], header[:]...)
 }
 
 // AnnounceSize is the size of the payload of the frame that announces a message in several
@@ -468,7 +471,7 @@ const AnnounceSize = 8
 // A message that takes several frames is announced: before them goes a frame that holds
 // nothing but the length of the whole message. Its reader then knows what is coming before it
 // has taken any of it, and can make room, or wait until it has some.
-func Send(dst io.Writer, frame int, kind byte, number uint32, msg []byte) error {
+func Send(dst io.Writer, frame int, kind byte, number uint64, msg []byte) error {
 	if len(msg) < HeaderSize || frame <= 0 {
 		return ErrFrame
 	}
@@ -478,7 +481,7 @@ func Send(dst io.Writer, frame int, kind byte, number uint32, msg []byte) error 
 		var announce [HeaderSize + AnnounceSize]byte
 		binary.BigEndian.PutUint32(announce[:], AnnounceSize)
 		announce[4] = kind | more
-		binary.BigEndian.PutUint32(announce[5:], number)
+		binary.BigEndian.PutUint64(announce[5:], number)
 		binary.BigEndian.PutUint64(announce[HeaderSize:], uint64(whole))
 		if _, err := dst.Write(announce[:]); err != nil {
 			return err
@@ -494,7 +497,7 @@ func Send(dst io.Writer, frame int, kind byte, number uint32, msg []byte) error 
 		}
 		binary.BigEndian.PutUint32(msg[at:], uint32(size))
 		msg[at+4] = kind | flag
-		binary.BigEndian.PutUint32(msg[at+5:], number)
+		binary.BigEndian.PutUint64(msg[at+5:], number)
 		if _, err := dst.Write(msg[at : at+HeaderSize+size]); err != nil {
 			return err
 		}
@@ -506,10 +509,10 @@ func Send(dst io.Writer, frame int, kind byte, number uint32, msg []byte) error 
 }
 
 // Cancel writes to dst the frame that asks the request of that number to stop.
-func Cancel(dst io.Writer, number uint32) error {
+func Cancel(dst io.Writer, number uint64) error {
 	var frame [HeaderSize]byte
 	frame[4] = KindCancel
-	binary.BigEndian.PutUint32(frame[5:], number)
+	binary.BigEndian.PutUint64(frame[5:], number)
 	_, err := dst.Write(frame[:])
 	return err
 }

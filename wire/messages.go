@@ -92,6 +92,12 @@ type Request struct {
 
 	// Timeout is how long the client will wait, in milliseconds; zero for no limit of its own.
 	Timeout uint32
+	// Needs is the lowest version of the protocol that serves the request rightly; zero for
+	// what the first version serves. A server that speaks a lower version on the session
+	// answers UNSUPPORTED and does nothing: it is what keeps a server of before from serving
+	// a request as if a field it does not know, and which changes what the request means,
+	// were not there.
+	Needs uint32
 	// Database is the database the request is for; empty for what belongs to the server as a
 	// whole.
 	Database string
@@ -342,6 +348,7 @@ type Cond struct {
 func (m *Request) Append(b []byte) []byte {
 	b = putUint(b, 1, uint64(m.Timeout))
 	b = putString(b, 2, m.Database)
+	b = putUint(b, 3, uint64(m.Needs))
 	if m.Op == 0 {
 		return b
 	}
@@ -435,7 +442,7 @@ func (m *Request) Append(b []byte) []byte {
 // Decode reads the request from b. It reports whether b is a request; a request this package
 // does not know has Op zero.
 func (m *Request) Decode(b []byte) bool {
-	m.Timeout, m.Database, m.Op = 0, "", 0
+	m.Timeout, m.Database, m.Needs, m.Op = 0, "", 0, 0
 	bud := budget{room: m.Room}
 	if bud.room <= 0 {
 		bud.room = DefaultRoom
@@ -453,6 +460,8 @@ func (m *Request) Decode(b []byte) bool {
 			m.Timeout = d.u32(how)
 		case field == 2:
 			m.Database = d.text(how)
+		case field == 3:
+			m.Needs = d.u32(how)
 		case field >= 10 && field < 256 && how == asBytes:
 			body, _ := d.inner(how)
 			m.Op = Op(field)
@@ -1867,7 +1876,20 @@ type Hello struct {
 	HasPassword bool
 	User        string
 	Password    string
+	// OtherLogin says, of a hello that was read, that it carries a way of logging in this
+	// package does not know: one of the fields kept for them (LoginFieldFirst to
+	// LoginFieldLast). The client says how it proves who it is before it knows what the
+	// server speaks, so a server tells such a hello from a wrong password, and answers
+	// UNSUPPORTED.
+	OtherLogin bool
 }
+
+// The fields of a Hello that are ways of logging in: the first is the password, and the
+// others are kept for the ways that come later.
+const (
+	LoginFieldFirst = 5
+	LoginFieldLast  = 15
+)
 
 // Welcome is the answer to Hello.
 type Welcome struct {
@@ -1940,6 +1962,9 @@ func (m *Hello) Decode(b []byte) bool {
 			}
 			d.bad = d.bad || body.bad
 		default:
+			if field > LoginFieldFirst && field <= LoginFieldLast {
+				m.OtherLogin = true
+			}
 			d.skip(how)
 		}
 	}

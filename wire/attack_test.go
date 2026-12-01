@@ -304,9 +304,9 @@ func TestAttackHeldWhatAReaderHoldsBeforeTheLogin(t *testing.T) {
 		t.Fatalf("a message that ends after the header of its second frame: %v", err)
 	}
 	afterTwo := cap(reader.buf) + cap(reader.whole)
-	t.Logf("before the login a reader holds %d bytes after a header of 9 bytes that announces %d, and %d bytes in the middle of a message of two frames", afterHeader, LoginFrame, afterTwo)
+	t.Logf("before the login a reader holds %d bytes after a header of 13 bytes that announces %d, and %d bytes in the middle of a message of two frames", afterHeader, LoginFrame, afterTwo)
 	if afterHeader > LoginFrame+HeaderSize+first {
-		t.Errorf("after a header of 9 bytes the reader holds %d bytes", afterHeader)
+		t.Errorf("after a header of 13 bytes the reader holds %d bytes", afterHeader)
 	}
 	if afterTwo > 2*LoginFrame+16<<10 {
 		t.Errorf("in the middle of a message of two frames the reader holds %d bytes, more than twice what a frame may hold before the login", afterTwo)
@@ -379,12 +379,12 @@ func TestAttackHeldFramesThatHoldNothing(t *testing.T) {
 	// Outside: a thousand of them are a thousand messages, each handed out, none swallowed.
 	var stream []byte
 	for i := 0; i < 1000; i++ {
-		stream = append(stream, frame(KindRequest, uint32(i), nil)...)
+		stream = append(stream, frame(KindRequest, uint64(i), nil)...)
 	}
 	reader := NewReader(bytes.NewReader(stream))
 	for i := 0; i < 1000; i++ {
 		kind, number, payload, err := reader.Next()
-		if err != nil || kind != KindRequest || number != uint32(i) || len(payload) != 0 {
+		if err != nil || kind != KindRequest || number != uint64(i) || len(payload) != 0 {
 			t.Fatalf("empty message %d: kind %d, number %d, %d bytes, %v", i, kind, number, len(payload), err)
 		}
 	}
@@ -517,7 +517,7 @@ func (s *attackSource) Read(p []byte) (int, error) {
 func TestAttackHeldTheReaderKeepsItsPlace(t *testing.T) {
 	type item struct {
 		kind    byte
-		number  uint32
+		number  uint64
 		payload []byte
 		start   int   // where its first frame begins in the stream
 		frames  []int // where each of its frames begins
@@ -528,7 +528,7 @@ func TestAttackHeldTheReaderKeepsItsPlace(t *testing.T) {
 		var items []item
 		var barriers []int
 		for i, n := 0, 5+rnd.IntN(120); i < n; i++ {
-			it := item{number: rnd.Uint32(), start: stream.Len()}
+			it := item{number: rnd.Uint64(), start: stream.Len()}
 			if rnd.IntN(3) == 0 {
 				it.kind = KindCancel
 				it.frames = []int{it.start}

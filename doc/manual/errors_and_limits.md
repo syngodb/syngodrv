@@ -60,7 +60,9 @@ the very error the embedded library would have returned.
 | `syngodrv.ErrServer` | the server failed to serve the request; its log says more |
 
 An error that only a server reports is a `*syngodrv.ServerError`, whose `Message` is what the
-server said. An import that was refused is a `*syngodrv.ImportError`, which names the line.
+server said and whose `Code` is the number the protocol gives the error. A server of a later
+release may report an error this driver has no name for: it is then `ErrServer`, and its
+`Code` tells it from another. An import that was refused is a `*syngodrv.ImportError`, which names the line.
 
 A context that ends returns the context's own error (`context.DeadlineExceeded`,
 `context.Canceled`).

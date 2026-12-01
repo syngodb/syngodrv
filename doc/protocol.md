@@ -1,9 +1,11 @@
 # The SyngoDB Server protocol, version 1
 
-**A draft that is spoken.** Written on paper in Phase 1, and since Phase 3 what this driver and
-SyngoDB Server speak. It is not promised before a public release: what the next phases teach
-may still change this page. The messages are defined in [`wire/syngo.proto`](../wire/syngo.proto),
-and the driver's package `wire` writes and reads them.
+**Version 1, as SyngoDB Server 7.0.0 speaks it, and promised from there on.** A server of any
+later release serves a client that speaks version 1 as this page says, and a client of any
+later release is served by a server of 7.0.0. What that promise holds, what may be added
+without a new version and what takes one is in "Versions, and what is promised" below. The
+messages are defined in [`wire/syngo.proto`](../wire/syngo.proto), and the driver's package
+`wire` writes and reads them.
 
 It is our own protocol. The measurements that decided it are in the server's plan: a read costs
 10 µs through it and 46 µs through gRPC.
@@ -61,13 +63,13 @@ left to wait for an answer that would not come.
 
 ## Frames
 
-Everything travels in frames. A frame is a header of 9 bytes and a payload:
+Everything travels in frames. A frame is a header of 13 bytes and a payload:
 
 | Bytes | What |
 | --- | --- |
 | 4 | the length of the payload, big endian |
 | 1 | the kind of frame, and one flag: "the message goes on in the next frame" |
-| 4 | the number of the request the frame belongs to, big endian |
+| 8 | the number of the request the frame belongs to, big endian |
 
 | Kind | From | Payload |
 | --- | --- | --- |
@@ -95,13 +97,21 @@ Everything travels in frames. A frame is a header of 9 bytes and a payload:
   message has as long to pass as a session may stay silent, and its frames are held to what
   was announced: a session that sends less, more, or too slowly is closed.
 - **Request numbers** are chosen by the client, each greater than the one before. An answer
-  carries the number of its request.
-- A frame that is not one of these, or that comes out of turn, ends the session.
+  carries the number of its request. A number is eight bytes: a connection does not run out
+  of them, however long it lives and however much it is asked.
+- A frame that is not one of these, or that comes out of turn, ends the session. The kind is
+  the low seven bits of its byte, and only the five kinds above are ever sent in version 1:
+  another kind, like another flag, comes with another version.
 
 ## The session
 
 1. The client sends `Hello`: the versions of the protocol it speaks, who it is (for the log), and
-   a user and password unless its certificate is its identity.
+   a user and password unless its certificate is its identity. **A way of logging in that the
+   server does not know is answered `UNSUPPORTED`**, with the version the server speaks, and
+   is no failed login: the client says how it proves who it is before it knows what the
+   server speaks, so a way that is added later must be told from a wrong password by a
+   server of before. The fields 5 to 15 of `Hello` are the ways of logging in, and 5 is the
+   password.
 2. The server answers `Welcome`: the version both will speak, the role of the session, and the
    limits the client must keep to (frame, message, idle time, open answers, and the length of
    a request when the role allows less than a message). Or it answers an error and closes.
@@ -158,6 +168,14 @@ Everything travels in frames. A frame is a header of 9 bytes and a payload:
 | `Restore`, `Import`, then `Part`, then `End` | done, and for an import its report | `Restore`, `Import`, from a reader |
 | `Compact`, `Measure` | done, a number | `Compact`, and none |
 | `Kept`, `BringBack`, `Discard` | the list, done | none |
+
+**A request says what its server must know.** `needs` is the lowest version of the protocol
+that serves the request rightly, and a server that speaks a lower one on the session answers
+`UNSUPPORTED`, with nothing done. A client leaves it out for what version 1 serves. It is for
+what is added later and must not be passed over: a field that changes what a request means
+(a write that is made only if something holds) would be ignored by a server of before, and
+the request served as if it were not there. Such a request carries the version that brought
+the field, and a server of before refuses it instead.
 
 Every request but those of the last three rows names its database. **A database is made on
 purpose**, with `EnsureDatabase`: one that is only named is answered `NO_DATABASE`.
@@ -416,12 +434,43 @@ document for `DUPLICATE`, where in the text for `INVALID_QUERY`).
 - `CANCEL` is the only thing a client may send before its answer. Any other frame ends the
   session: a client that sends its next request without waiting is refused at the second.
 
-## Versions
+## Versions, and what is promised
 
 - `Hello` states a range of versions and `Welcome` picks the highest both know. A server that
   shares none answers an error that names what it speaks.
-- Inside a version, messages only grow: a field that is added is ignored by whoever does not
-  know it, and a request the server does not know is answered `UNSUPPORTED`.
+- **A server speaks every version it ever spoke.** A client of version 1 is served by every
+  later server as this page says.
+
+**What never changes in version 1**: the frame and its header; the five kinds of frame; the
+numbers of the fields, of the kinds of request and of answer, and of the codes that are
+there, and what each means; that a value is JSON text; that a request is answered by one
+answer, and that nothing is sent by the server but answers.
+
+**What may be added without a new version**, because whoever does not know it loses nothing:
+
+- a field of a message, where passing it over leaves the request, or the answer, what it was;
+- a kind of request: a server that does not know it answers `UNSUPPORTED`, and the session
+  goes on;
+- a value of an enumeration in a request, answered `UNSUPPORTED` the same way;
+- a code of an error: a driver that does not know it reports an error of the server with its
+  words (this driver gives the number of the code as well);
+- a kind of answer, to a kind of request that is new with it.
+
+**What takes a new version**: whatever a peer must not pass over. A field that changes what
+an existing request means; a new kind of frame or a flag; anything the server would send
+without being asked; a change of what is there. A request that uses such a thing says so with
+`needs`, so that a server of before refuses it even from a client that did not look at the
+version it was welcomed with.
+
+**Numbers kept for later**, which nothing of version 1 uses:
+
+| Where | Kept |
+| --- | --- |
+| `Hello` | fields 5 to 15 are the ways of logging in (5 is the password); 16 and up are free |
+| `Request` | fields 1 to 9 are the request's own (1 the time, 2 the database, 3 `needs`); 10 to 255 are the kinds of request |
+| The kinds of frame | 6 to 127 |
+| The byte of the kind | the high bit says the message goes on; no other flag is defined |
+| The codes | 1 to 29 are the public package's, 30 and up the server's; a number is never given a second meaning |
 
 ## How the messages are written
 

@@ -17,16 +17,16 @@ func message(payload []byte) []byte {
 }
 
 // frame makes one frame by hand.
-func frame(kind byte, number uint32, payload []byte) []byte {
+func frame(kind byte, number uint64, payload []byte) []byte {
 	out := make([]byte, HeaderSize, HeaderSize+len(payload))
 	binary.BigEndian.PutUint32(out, uint32(len(payload)))
 	out[4] = kind
-	binary.BigEndian.PutUint32(out[5:], number)
+	binary.BigEndian.PutUint64(out[5:], number)
 	return append(out, payload...)
 }
 
 // announced is the frame that goes before a message in several frames: the length of the whole.
-func announced(kind byte, number uint32, whole int) []byte {
+func announced(kind byte, number uint64, whole int) []byte {
 	return frame(kind|more, number, binary.BigEndian.AppendUint64(nil, uint64(whole)))
 }
 
@@ -52,7 +52,7 @@ func TestWhatIsSentIsRead(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				payload := random(r, size)
 				sent = append(sent, payload)
-				if err := Send(&conn, cut, KindRequest, uint32(100+i), message(payload)); err != nil {
+				if err := Send(&conn, cut, KindRequest, uint64(100+i), message(payload)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -74,7 +74,7 @@ func TestWhatIsSentIsRead(t *testing.T) {
 				reader.Limits(MaxFrame, 1<<20)
 				for i, want := range sent {
 					kind, number, got, err := reader.Next()
-					if err != nil || kind != KindRequest || number != uint32(100+i) || !bytes.Equal(got, want) {
+					if err != nil || kind != KindRequest || number != uint64(100+i) || !bytes.Equal(got, want) {
 						t.Fatalf("%d bytes in frames of %d, %s, message %d: kind %d, number %d, %d bytes, %v", size, cut, name, i, kind, number, len(got), err)
 					}
 				}
@@ -251,11 +251,13 @@ func FuzzReader(f *testing.F) {
 
 // Whatever is sent in frames of whatever size is read back as it was.
 func FuzzSend(f *testing.F) {
-	f.Add([]byte("a message"), uint16(4), uint32(7))
-	f.Add([]byte{}, uint16(1), uint32(0))
+	f.Add([]byte("a message"), uint16(4), uint64(7))
+	f.Add([]byte{}, uint16(1), uint64(0))
 	// Found by this target on Windows: a message shorter than the frame that announces it.
-	f.Add([]byte("ab"), uint16(1), uint32(0))
-	f.Fuzz(func(t *testing.T, payload []byte, cut uint16, number uint32) {
+	f.Add([]byte("ab"), uint16(1), uint64(0))
+	// A number that four bytes do not hold: the number of a request is eight.
+	f.Add([]byte("a message"), uint16(3), uint64(1)<<40+5)
+	f.Fuzz(func(t *testing.T, payload []byte, cut uint16, number uint64) {
 		if cut == 0 || len(payload)/int(cut) > 10_000 {
 			return
 		}
@@ -312,7 +314,7 @@ func TestAHeaderReadOnTheSideLeavesTheLastMessageAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if err := Cancel(&conn, uint32(5+i)); err != nil {
+		if err := Cancel(&conn, uint64(5+i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -336,7 +338,7 @@ func TestAHeaderReadOnTheSideLeavesTheLastMessageAlone(t *testing.T) {
 		}
 		for i := 0; i < 3; i++ {
 			kind, number, size, err := reader.Header()
-			if err != nil || kind != KindCancel || number != uint32(5+i) || size != 0 {
+			if err != nil || kind != KindCancel || number != uint64(5+i) || size != 0 {
 				t.Fatalf("%s: header %d on the side: kind %d, number %d, size %d, %v", name, i, kind, number, size, err)
 			}
 			if !bytes.Equal(payload, request) {
@@ -439,7 +441,7 @@ func TestAMessageThatArrivesWholeIsReadAtOnce(t *testing.T) {
 		size := (i*379 + 11) % 990
 		sizes = append(sizes, size)
 		var one bytes.Buffer
-		if err := Send(&one, MaxFrame, KindRequest, uint32(i+1), append(Begin(nil), bytes.Repeat([]byte{byte(i)}, size)...)); err != nil {
+		if err := Send(&one, MaxFrame, KindRequest, uint64(i+1), append(Begin(nil), bytes.Repeat([]byte{byte(i)}, size)...)); err != nil {
 			t.Fatal(err)
 		}
 		src.messages = append(src.messages, one.Bytes())
@@ -447,7 +449,7 @@ func TestAMessageThatArrivesWholeIsReadAtOnce(t *testing.T) {
 	r := NewReader(src)
 	for i, size := range sizes {
 		kind, number, payload, err := r.Next()
-		if err != nil || kind != KindRequest || number != uint32(i+1) || len(payload) != size || (size > 0 && (payload[0] != byte(i) || payload[size-1] != byte(i))) {
+		if err != nil || kind != KindRequest || number != uint64(i+1) || len(payload) != size || (size > 0 && (payload[0] != byte(i) || payload[size-1] != byte(i))) {
 			t.Fatalf("message %d: kind %d, number %d, %d bytes of %d, %v", i, kind, number, len(payload), size, err)
 		}
 	}
@@ -485,7 +487,7 @@ func TestALongMessageIsAnnouncedBeforeItIsRead(t *testing.T) {
 		var ends []int
 		for i, size := range sizes {
 			sent = append(sent, random(r, size))
-			if err := Send(&conn, cut, KindRequest, uint32(i+1), message(sent[i])); err != nil {
+			if err := Send(&conn, cut, KindRequest, uint64(i+1), message(sent[i])); err != nil {
 				t.Fatal(err)
 			}
 			ends = append(ends, conn.Len())
@@ -509,7 +511,7 @@ func TestALongMessageIsAnnouncedBeforeItIsRead(t *testing.T) {
 		for i := range sizes {
 			src.until = ends[i]
 			_, number, payload, err := reader.Next()
-			if err != nil || number != uint32(i+1) || !bytes.Equal(payload, sent[i]) {
+			if err != nil || number != uint64(i+1) || !bytes.Equal(payload, sent[i]) {
 				t.Fatalf("frames of %d, message %d: number %d, %d bytes, %v", cut, i, number, len(payload), err)
 			}
 			if reader.Pending() != 0 || src.read != ends[i] {
@@ -538,12 +540,12 @@ func TestALongMessageIsAnnouncedBeforeItIsRead(t *testing.T) {
 		reader.Announce = func(int) error { return refused }
 		var err error
 		var kind byte
-		var number uint32
+		var number uint64
 		for n := 0; err == nil && n < 3; n++ {
 			kind, number, _, err = reader.Next()
 		}
 		// The message that was refused is named: whoever refuses it can answer it.
-		if err != refused || kind != KindRequest || number != uint32(i+1) {
+		if err != refused || kind != KindRequest || number != uint64(i+1) {
 			t.Errorf("an announcement that is refused: kind %d, number %d, %v", kind, number, err)
 		}
 		// The first message was read, and with it as much of the second as the room of the
@@ -566,7 +568,7 @@ func TestAMessageThatIsRefusedPassesAndTheNextIsRead(t *testing.T) {
 		var sent [][]byte
 		for i, size := range sizes {
 			sent = append(sent, random(r, size))
-			if err := Send(&conn, cut, KindRequest, uint32(i+1), message(sent[i])); err != nil {
+			if err := Send(&conn, cut, KindRequest, uint64(i+1), message(sent[i])); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -593,7 +595,7 @@ func TestAMessageThatIsRefusedPassesAndTheNextIsRead(t *testing.T) {
 			for i, want := range sent {
 				kind, number, got, err := reader.Next()
 				if len(want) > reader.Over {
-					if err != ErrRefused || kind != KindRequest || number != uint32(i+1) || got != nil {
+					if err != ErrRefused || kind != KindRequest || number != uint64(i+1) || got != nil {
 						t.Fatalf("frames of %d, %s: a message of %d bytes that was refused: kind %d, number %d, %d bytes, %v", cut, name, len(want), kind, number, len(got), err)
 					}
 					if reader.Midway() {
@@ -601,7 +603,7 @@ func TestAMessageThatIsRefusedPassesAndTheNextIsRead(t *testing.T) {
 					}
 					continue
 				}
-				if err != nil || kind != KindRequest || number != uint32(i+1) || !bytes.Equal(got, want) {
+				if err != nil || kind != KindRequest || number != uint64(i+1) || !bytes.Equal(got, want) {
 					t.Fatalf("frames of %d, %s: the message of %d bytes after one that passed: kind %d, number %d, %d bytes, %v", cut, name, len(want), kind, number, len(got), err)
 				}
 			}
@@ -635,7 +637,7 @@ func TestAMessageThatPassesIsHeldToWhatWasAnnounced(t *testing.T) {
 		return reader, err
 	}
 	part := bytes.Repeat([]byte{'p'}, 400)
-	more := func(kind byte, number uint32, payload []byte) []byte {
+	more := func(kind byte, number uint64, payload []byte) []byte {
 		f := frame(kind, number, payload)
 		f[4] |= 0x80
 		return f

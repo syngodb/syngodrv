@@ -35,13 +35,13 @@ type conn struct {
 	req  wire.Request
 	resp wire.Response
 	// number is the number of the last request sent.
-	number  uint32
+	number  uint64
 	welcome wire.Welcome
 	// wmu is held by whoever writes to the connection: the request, or the frame that asks the
 	// server to stop it, which is written from elsewhere when the program's context ends.
 	wmu sync.Mutex
 	// answered is the number of the last request whose answer was read, under wmu.
-	answered uint32
+	answered uint64
 	// broken says the connection is of no further use.
 	broken bool
 	// fresh says the connection was made for the request it is serving, not taken from the pool:
@@ -340,7 +340,7 @@ func (cn *conn) once(ctx context.Context) error {
 	var kind byte
 	var payload []byte
 	for {
-		var got uint32
+		var got uint64
 		if kind, got, payload, err = cn.in.Next(); err != nil || kind != wire.KindResponse || got == number {
 			break
 		}
@@ -371,7 +371,7 @@ func (cn *conn) once(ctx context.Context) error {
 }
 
 // interrupt asks the server to stop the request of that number, and gives it a moment to answer.
-func (cn *conn) interrupt(number uint32) {
+func (cn *conn) interrupt(number uint64) {
 	cn.wmu.Lock()
 	defer cn.wmu.Unlock()
 	if cn.answered >= number {
