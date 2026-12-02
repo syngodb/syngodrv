@@ -17,13 +17,14 @@ import (
 `syngo.ErrNotFound`). It is the package a program that embeds its database uses too, so the
 same code reads the same either way.
 
-Until the first tags exist, a program that sits beside the two checkouts builds against them
-with two lines in its `go.mod`:
+A program takes the driver by its version, and `syngo` comes with it:
 
 ```
-replace github.com/syngodb/syngodrv => ../syngodrv
-replace github.com/syngodb/syngo => ../syngo
+go get github.com/syngodb/syngodrv@v0.1.0
 ```
+
+The driver is at v0, so a later version may still change what a program calls. `syngo` is at
+v1: what a program writes with it stays as it is.
 
 ## Connect
 

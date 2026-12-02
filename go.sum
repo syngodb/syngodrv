@@ -1,2 +1,4 @@
 github.com/goccy/go-json v0.12.0 h1:pD+oWouAiz4yruwXIt/iT+lOMeyhr1aTtxzaMP/RgVI=
 github.com/goccy/go-json v0.12.0/go.mod h1:3NdmfEkZlB7YI5UFw/qdFKq8XN1aiWR0YyRPWZNQltY=
+github.com/syngodb/syngo v1.0.0 h1:DilR4HrQXoMqbBKwLjxs3+xSwTARfbexnPr4VK90SIg=
+github.com/syngodb/syngo v1.0.0/go.mod h1:UuNrWml9XZI6ZVirX9DX96McjWPVmOCgSk1y7++8O9o=
