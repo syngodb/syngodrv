@@ -48,8 +48,10 @@ func (c *Client) Export(ctx context.Context, database string, w io.Writer) error
 // download pulls a stream of the server, a part at a time, on one connection, and writes each
 // part to w before it asks for the next: the server goes no faster than w takes.
 func (c *Client) download(ctx context.Context, database string, op wire.Op, w io.Writer) error {
-	c.changing.RLock()
-	defer c.changing.RUnlock()
+	if err := c.changing.pass(ctx); err != nil {
+		return err
+	}
+	defer c.changing.passed()
 	cn, err := c.take(ctx)
 	if err != nil {
 		return err
@@ -59,7 +61,7 @@ func (c *Client) download(ctx context.Context, database string, op wire.Op, w io
 		return cn.exchange(ctx)
 	}
 	err = send()
-	if err != nil && !cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && !cn.fresh && (unsent(err) || (died(err) && ctx.Err() == nil)) {
 		// A connection that died in the pool: nothing was changed, and it is asked again.
 		if cn, err = c.again(ctx, cn); err != nil {
 			return err
@@ -105,6 +107,7 @@ func (c *Client) download(ctx context.Context, database string, op wire.Op, w io
 		}
 		req := cn.begin(database)
 		req.Op, req.Cursor = wire.OpNext, cursor
+		cn.pulls = pullsStream
 		err = cn.exchange(ctx)
 	}
 }
@@ -133,7 +136,7 @@ func (c *Client) Restore(ctx context.Context, database string, r io.Reader, opti
 			option(&how)
 		}
 	}
-	_, err := c.upload(ctx, r, func(req *wire.Request) {
+	_, err := c.upload(ctx, r, false, func(req *wire.Request) {
 		req.Op, req.Restore = wire.OpRestore, wire.Restore{Name: database, Passphrase: how.passphrase}
 	})
 	return err
@@ -197,7 +200,7 @@ func (c *Client) Import(ctx context.Context, database string, r io.Reader, optio
 			option(&how)
 		}
 	}
-	did, err := c.upload(ctx, r, func(req *wire.Request) {
+	did, err := c.upload(ctx, r, true, func(req *wire.Request) {
 		req.Op, req.Import = wire.OpImport, wire.Import{Name: database, Replace: how.replace, SkipRefused: how.skip}
 	})
 	var report ImportReport
@@ -220,9 +223,14 @@ func refusalOf(r *wire.Refusal) *ImportError {
 
 // upload sends what r holds to the server, a part at a time, on one connection: begin fills
 // the request that begins the upload. It returns the report of an import.
-func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.Request)) (*wire.Report, error) {
-	c.changing.RLock()
-	defer c.changing.RUnlock()
+//
+// imports says the upload is an import, which alone is answered with a report: a restore that
+// is answered with one was not restored, whatever the server calls it.
+func (c *Client) upload(ctx context.Context, r io.Reader, imports bool, begin func(req *wire.Request)) (*wire.Report, error) {
+	if err := c.changing.pass(ctx); err != nil {
+		return nil, err
+	}
+	defer c.changing.passed()
 	cn, err := c.take(ctx)
 	if err != nil {
 		return nil, err
@@ -235,7 +243,7 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 	}
 	begin(cn.begin(""))
 	err = cn.exchange(ctx)
-	if err != nil && !cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && !cn.fresh && (unsent(err) || (died(err) && ctx.Err() == nil)) {
 		// A connection that waited in the pool and is dead. The beginning of an upload is
 		// begun again on a new one: what the dead one began, if the server heard of it at all,
 		// ended with its session.
@@ -254,9 +262,15 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 	// that the rest will not come, unless it said itself that the upload is over (a part or an
 	// end that is answered with an error ends it there), or the connection is no more. An
 	// upload the server no longer has is answered so, which is as good.
-	failed := func(err error) (*wire.Report, error) {
+	//
+	// over says the error is the server's answer to a part or to the end of this upload, and
+	// not one that stopped the request with nothing done: only then has the server said that
+	// the upload is no more. An error of a server that the reader of the upload returned (the
+	// export of another call, piped in) says nothing of this upload.
+	failed := func(err error, answered bool) (*wire.Report, error) {
 		var said *ServerError
-		if !cn.broken && !errors.As(err, &said) {
+		over := answered && errors.As(err, &said) && !stopped(err)
+		if !cn.broken && !over {
 			req := cn.begin("")
 			req.Op, req.Abandon = wire.OpEnd, true
 			stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -271,7 +285,7 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 	// The report is the server's memory of the connection until the next request: it is
 	// copied before the connection is given back.
 	report := func() *wire.Report {
-		if cn.resp.Result != wire.ResultReport {
+		if cn.resp.Result != wire.ResultReport || !imports {
 			return nil
 		}
 		did := cn.resp.Report
@@ -287,7 +301,13 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 			err := cn.exchange(ctx)
 			req.Part = nil
 			if err != nil {
-				return failed(lost(err, false))
+				return failed(lost(err, false), true)
+			}
+			if cn.resp.Result == wire.ResultReport && !imports {
+				// A report is what an import is answered with: a restore that is answered so
+				// was not restored, and the connection is not believed further.
+				cn.broken = true
+				return failed(fmt.Errorf("%w: the server answered a part of a restore with the report of an import", ErrProtocol), false)
 			}
 			if did := report(); did != nil {
 				// An import that stopped at a line: it is over.
@@ -299,13 +319,19 @@ func (c *Client) upload(ctx context.Context, r io.Reader, begin func(req *wire.R
 			break
 		}
 		if rerr != nil {
-			return failed(rerr)
+			return failed(rerr, false)
 		}
 	}
 	req := cn.begin("")
 	req.Op, req.Abandon = wire.OpEnd, false
 	if err := cn.exchange(ctx); err != nil {
-		return failed(lost(err, false))
+		return failed(lost(err, false), true)
+	}
+	if (cn.resp.Result == wire.ResultReport) != imports {
+		// An import ends with its report and a restore with "done": the other way round, the
+		// server did not do what was asked.
+		cn.broken = true
+		return failed(fmt.Errorf("%w: the server ended an upload with an answer of another kind", ErrProtocol), false)
 	}
 	did := report()
 	c.give(cn)

@@ -89,6 +89,9 @@ type Request struct {
 	Room int
 	Over bool
 	Used int
+	// secret says a kind that holds a secret was read from the message, whatever kind the
+	// request ended as (see Secret).
+	secret bool
 
 	// Timeout is how long the client will wait, in milliseconds; zero for no limit of its own.
 	Timeout uint32
@@ -181,6 +184,62 @@ type SetPassword struct {
 	Old, New string
 }
 
+// Answers says whether an answer of that kind is one a request of this kind is answered with,
+// an error apart: whoever reads an answer holds it to what was asked, and does not take a
+// number for a document because the peer sent one.
+func (m *Request) Answers(with Result) bool {
+	switch m.Op {
+	case OpGet:
+		return with == ResultDocument
+	case OpExists:
+		return with == ResultFound
+	case OpCount, OpMeasure:
+		return with == ResultNumber
+	case OpPut, OpPutBatch:
+		return with == ResultStored
+	case OpQuery:
+		switch m.Query.Answer {
+		case AnswerDocuments, AnswerIDs, AnswerPage:
+			return with == ResultBatch
+		case AnswerCount, AnswerDelete:
+			return with == ResultNumber
+		case AnswerExplain:
+			return with == ResultText
+		case AnswerFirst:
+			return with == ResultDocument
+		}
+		return false
+	case OpNext:
+		return with == ResultBatch || with == ResultStream
+	case OpIndexes:
+		return with == ResultIndexes
+	case OpCollections:
+		return with == ResultNames
+	case OpStats:
+		return with == ResultStats
+	case OpDatabases:
+		if m.Details {
+			return with == ResultDatabases
+		}
+		return with == ResultNames
+	case OpUsers:
+		return with == ResultUsers
+	case OpIdentities:
+		return with == ResultIdentities
+	case OpBackup, OpExport:
+		return with == ResultStream
+	case OpPart, OpEnd:
+		// The end of an import, or its stopping at a line it refused, is answered with what
+		// it did.
+		return with == ResultDone || with == ResultReport
+	case OpKept:
+		return with == ResultKept
+	}
+	// Everything else is done, or is an error: a kind this package does not know among them,
+	// which nobody asks.
+	return with == ResultDone
+}
+
 // Forget lets go of what a request holds that is a secret, once the request was served: the
 // passwords of PutUser and SetPassword, and the passphrase of Restore. Whoever read the request
 // from a connection wipes the message they lay in as well.
@@ -190,7 +249,7 @@ func (m *Request) Forget() {
 
 // Secret says whether the request carries a password or a passphrase.
 func (m *Request) Secret() bool {
-	return m.Op == OpPutUser || m.Op == OpSetPassword || m.Op == OpRestore
+	return m.secret || m.Op == OpPutUser || m.Op == OpSetPassword || m.Op == OpRestore
 }
 
 type Get struct {
@@ -439,10 +498,34 @@ func (m *Request) Append(b []byte) []byte {
 	return shut(b, at)
 }
 
+// NeedsOf is the version of the protocol a request says it needs, read from a message that
+// may not be a request this package can read: a request of a later version is one such, and
+// what it needs is how its reader knows. It is zero when the message does not say.
+func NeedsOf(b []byte) uint32 {
+	d := decoder{b: b}
+	needs := uint32(0)
+	for {
+		field, how, ok := d.next()
+		if !ok {
+			return needs
+		}
+		if field == 3 && how == asVarint {
+			if said := d.u32(how); !d.bad {
+				needs = said
+			}
+			continue
+		}
+		if d.skip(how); d.bad {
+			// What stands before this point is what a reader could read of it.
+			return needs
+		}
+	}
+}
+
 // Decode reads the request from b. It reports whether b is a request; a request this package
 // does not know has Op zero.
 func (m *Request) Decode(b []byte) bool {
-	m.Timeout, m.Database, m.Needs, m.Op = 0, "", 0, 0
+	m.Timeout, m.Database, m.Needs, m.Op, m.secret = 0, "", 0, 0, false
 	bud := budget{room: m.Room}
 	if bud.room <= 0 {
 		bud.room = DefaultRoom
@@ -457,14 +540,26 @@ func (m *Request) Decode(b []byte) bool {
 		}
 		switch {
 		case field == 1:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Timeout = d.u32(how)
 		case field == 2:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Database = d.text(how)
 		case field == 3:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Needs = d.u32(how)
 		case field >= 10 && field < 256 && how == asBytes:
 			body, _ := d.inner(how)
 			m.Op = Op(field)
+			// A message that holds one kind and then another is read as the last: a secret
+			// the first one held is in the request still, and the request says so.
+			m.secret = m.secret || m.Op == OpPutUser || m.Op == OpSetPassword || m.Op == OpRestore
 			switch m.Op {
 			case OpPing, OpCommit, OpRollback, OpCollections, OpStats, OpUsers, OpIdentities,
 				OpBackup, OpExport, OpCompact, OpKept:
@@ -478,6 +573,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.Details = body.bool(h)
 					default:
 						body.skip(h)
@@ -492,10 +590,19 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.PutIdentity.Name = body.text(h)
 					case 2:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.PutIdentity.Role = body.small(h)
 					case 3:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.PutIdentity.Fingerprint = body.text(h)
 					default:
 						body.skip(h)
@@ -510,10 +617,19 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Get.Collection = body.text(h)
 					case 2:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Get.ID = body.text(h)
 					case 3:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.Get.Stamp = body.bool(h)
 					default:
 						body.skip(h)
@@ -528,8 +644,14 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Exists.Collection = body.text(h)
 					case 2:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Exists.ID = body.text(h)
 					default:
 						body.skip(h)
@@ -544,6 +666,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Count.Collection = body.text(h)
 					default:
 						body.skip(h)
@@ -570,8 +695,14 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Delete.Collection = body.text(h)
 					case 2:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Delete.ID = body.text(h)
 					default:
 						body.skip(h)
@@ -588,8 +719,14 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.ReadOnly = body.bool(h)
 					case 2:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.Again = body.bool(h)
 					default:
 						body.skip(h)
@@ -604,6 +741,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.EnsureIndex.Collection = body.text(h)
 					case 2:
 						in, ok := body.inner(h)
@@ -626,8 +766,14 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Named.Collection = body.text(h)
 					case 2:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Named.Name = body.text(h)
 					default:
 						body.skip(h)
@@ -642,10 +788,19 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.PutUser.Name = body.text(h)
 					case 2:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.PutUser.Role = body.small(h)
 					case 3:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.PutUser.Password = body.text(h)
 					default:
 						body.skip(h)
@@ -660,8 +815,14 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.SetPassword.Old = body.text(h)
 					case 2:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.SetPassword.New = body.text(h)
 					default:
 						body.skip(h)
@@ -677,6 +838,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						text = body.text(h)
 					default:
 						body.skip(h)
@@ -696,8 +860,14 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Restore.Name = body.text(h)
 					case 2:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Restore.Passphrase = body.text(h)
 					default:
 						body.skip(h)
@@ -712,10 +882,19 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Import.Name = body.text(h)
 					case 2:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.Import.Replace = body.bool(h)
 					case 3:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.Import.SkipRefused = body.bool(h)
 					default:
 						body.skip(h)
@@ -730,6 +909,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Part = body.bytes(h)
 					default:
 						body.skip(h)
@@ -744,6 +926,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.Abandon = body.bool(h)
 					default:
 						body.skip(h)
@@ -758,6 +943,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Measure = body.text(h)
 					default:
 						body.skip(h)
@@ -772,6 +960,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.KeptID = body.uint(h)
 					default:
 						body.skip(h)
@@ -786,6 +977,9 @@ func (m *Request) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.Cursor = body.uint(h)
 					default:
 						body.skip(h)
@@ -861,6 +1055,9 @@ func (m *Query) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Collection = d.text(how)
 		case 2:
 			body, ok := d.inner(how)
@@ -885,6 +1082,9 @@ func (m *Query) decode(d *decoder) {
 				}
 				switch f {
 				case 1:
+					if !body.is(h, asBytes) {
+						continue
+					}
 					m.Text = body.text(h)
 				case 2:
 					entry, ok := body.inner(h)
@@ -899,6 +1099,9 @@ func (m *Query) decode(d *decoder) {
 						}
 						switch f {
 						case 1:
+							if !entry.is(h, asBytes) {
+								continue
+							}
 							arg.Name = entry.text(h)
 						case 2:
 							value, ok := entry.inner(h)
@@ -922,6 +1125,9 @@ func (m *Query) decode(d *decoder) {
 									}
 									arg.Values = append(arg.Values, value.bytes(h))
 								case 2:
+									if !value.is(h, asVarint) {
+										continue
+									}
 									arg.List = value.bool(h)
 								default:
 									value.skip(h)
@@ -965,10 +1171,19 @@ func (m *Query) decode(d *decoder) {
 					}
 					switch f {
 					case 1:
+						if !one.is(h, asBytes) {
+							continue
+						}
 						order.Field = one.text(h)
 					case 2:
+						if !one.is(h, asVarint) {
+							continue
+						}
 						order.Descending = one.bool(h)
 					case 3:
+						if !one.is(h, asVarint) {
+							continue
+						}
 						order.Relevance = one.bool(h)
 					default:
 						one.skip(h)
@@ -999,10 +1214,19 @@ func (m *Query) decode(d *decoder) {
 			}
 			m.Offset, m.HasOffset = d.uint(how), true
 		case 8:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.After = d.text(how)
 		case 9:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Answer = Answer(d.small(how))
 		case 10:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.PageSize = d.u32(how)
 		default:
 			d.skip(how)
@@ -1033,7 +1257,11 @@ func (m *Cond) append(b []byte) []byte {
 
 func (m *Cond) decode(d *decoder, depth int) {
 	if depth > CondDepth {
-		d.bad = true
+		// Too much, and not no message: the request is refused as too large, and its session
+		// goes on.
+		if d.bad = true; d.bud != nil {
+			d.bud.over = true
+		}
 		return
 	}
 	for {
@@ -1043,10 +1271,19 @@ func (m *Cond) decode(d *decoder, depth int) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Op = d.small(how)
 		case 2:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Negated = d.bool(how)
 		case 3:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Field = d.text(how)
 		case 4:
 			if how != asBytes {
@@ -1058,6 +1295,9 @@ func (m *Cond) decode(d *decoder, depth int) {
 			}
 			m.Values = append(m.Values, d.bytes(how))
 		case 5:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Language = d.text(how)
 		case 6:
 			body, ok := d.inner(how)
@@ -1139,8 +1379,14 @@ func (m *Write) decode(d *decoder) {
 				}
 				switch f {
 				case 1:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.ExpireAt.Seconds = int64(body.uint(h))
 				case 2:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.ExpireAt.Nanos = body.i32(h)
 				default:
 					body.skip(h)
@@ -1187,10 +1433,19 @@ func (m *Put) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Collection = d.text(how)
 		case 2:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Mode = d.small(how)
 		case 3:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Document = d.bytes(how)
 		case 4:
 			m.Options.options(d, how)
@@ -1208,6 +1463,9 @@ func (m *PutBatch) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Collection = d.text(how)
 		case 2:
 			if how != asBytes {
@@ -1234,10 +1492,19 @@ func (m *Patch) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Collection = d.text(how)
 		case 2:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.ID = d.text(how)
 		case 3:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Patch = d.bytes(how)
 		case 4:
 			m.Options.options(d, how)
@@ -1255,14 +1522,29 @@ func (m *Modify) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Collection = d.text(how)
 		case 2:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.ID = d.text(how)
 		case 3:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Stamp = d.bytes(how)
 		case 4:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Before = d.bytes(how)
 		case 5:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.After = d.bytes(how)
 		case 6:
 			m.Options.options(d, how)
@@ -1295,6 +1577,9 @@ func (m *Index) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Name = d.text(how)
 		case 2:
 			if how != asBytes {
@@ -1306,6 +1591,9 @@ func (m *Index) decode(d *decoder) {
 			}
 			m.Fields = append(m.Fields, d.text(how))
 		case 3:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Unique = d.bool(how)
 		default:
 			d.skip(how)
@@ -1599,8 +1887,14 @@ func (m *Error) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Code = d.u32(how)
 		case 2:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Message = d.text(how)
 		case 3, 4, 5, 6, 7:
 			body, ok := d.inner(how)
@@ -1619,10 +1913,19 @@ func (m *Error) decode(d *decoder) {
 				case DetailDuplicate:
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Duplicate.Collection = body.text(h)
 					case 2:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Duplicate.Index = body.text(h)
 					case 3:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.Duplicate.Holder = body.text(h)
 					default:
 						body.skip(h)
@@ -1630,8 +1933,14 @@ func (m *Error) decode(d *decoder) {
 				case DetailDocument:
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.BadDocument.Reason = body.text(h)
 					case 2:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.BadDocument.Offset = body.i32(h)
 					default:
 						body.skip(h)
@@ -1639,24 +1948,36 @@ func (m *Error) decode(d *decoder) {
 				case DetailQuery:
 					switch f {
 					case 1:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.BadQuery.Reason = body.text(h)
 					case 2:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.BadQuery.Line = body.u32(h)
 					case 3:
+						if !body.is(h, asVarint) {
+							continue
+						}
 						m.BadQuery.Column = body.u32(h)
 					case 4:
+						if !body.is(h, asBytes) {
+							continue
+						}
 						m.BadQuery.Text = body.text(h)
 					default:
 						body.skip(h)
 					}
 				case DetailConflict:
-					if f == 1 {
+					if f == 1 && h == asVarint {
 						m.Attempts = body.u32(h)
 					} else {
 						body.skip(h)
 					}
 				case DetailWait:
-					if f == 1 {
+					if f == 1 && h == asVarint {
 						m.WaitMS = body.u32(h)
 					} else {
 						body.skip(h)
@@ -1690,6 +2011,9 @@ func (m *Refusal) decode(d *decoder) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Line = int64(d.uint(how))
 		case 2:
 			in, ok := d.inner(how)
@@ -1793,8 +2117,14 @@ func (m *Stats) decode(d *decoder) {
 				}
 				switch f {
 				case 1:
+					if !body.is(h, asBytes) {
+						continue
+					}
 					c.Name = body.text(h)
 				case 2:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					c.Documents = int64(body.uint(h))
 				case 3:
 					one, ok := body.inner(h)
@@ -1822,10 +2152,19 @@ func (m *Stats) decode(d *decoder) {
 							x.Index.decode(&in)
 							one.bad = one.bad || in.bad
 						case 2:
+							if !one.is(h, asVarint) {
+								continue
+							}
 							x.Building = one.bool(h)
 						case 3:
+							if !one.is(h, asVarint) {
+								continue
+							}
 							x.Rebuilding = one.bool(h)
 						case 4:
+							if !one.is(h, asVarint) {
+								continue
+							}
 							x.Stale = one.bool(h)
 						default:
 							one.skip(h)
@@ -1838,6 +2177,9 @@ func (m *Stats) decode(d *decoder) {
 			}
 			d.bad = d.bad || body.bad
 		case 2:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.DiskBytes = int64(d.uint(how))
 		case 3, 4, 5, 6, 7:
 			body, ok := d.inner(how)
@@ -1933,12 +2275,24 @@ func (m *Hello) Decode(b []byte) bool {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.ProtocolMin = d.u32(how)
 		case 2:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.ProtocolMax = d.u32(how)
 		case 3:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Driver = d.text(how)
 		case 4:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Program = d.text(how)
 		case 5:
 			body, ok := d.inner(how)
@@ -1953,8 +2307,14 @@ func (m *Hello) Decode(b []byte) bool {
 				}
 				switch f {
 				case 1:
+					if !body.is(h, asBytes) {
+						continue
+					}
 					m.User = body.text(h)
 				case 2:
+					if !body.is(h, asBytes) {
+						continue
+					}
 					m.Password = body.text(h)
 				default:
 					body.skip(h)
@@ -1993,20 +2353,44 @@ func (m *Welcome) Decode(b []byte) bool {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Protocol = d.u32(how)
 		case 2:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.ServerVersion = d.text(how)
 		case 3:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Role = d.small(how)
 		case 4:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.MaxFrame = d.u32(how)
 		case 5:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.MaxMessage = d.uint(how)
 		case 6:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.IdleSeconds = d.u32(how)
 		case 7:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.MaxCursors = d.u32(how)
 		case 8:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.MaxRequest = d.uint(how)
 		default:
 			d.skip(how)
@@ -2058,22 +2442,43 @@ func (m *Document) decode(d *decoder, alias bool) {
 		}
 		switch field {
 		case 1:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			if alias {
 				m.ID = d.lying(how)
 			} else {
 				m.ID = d.text(how)
 			}
 		case 2:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.JSON = d.bytes(how)
 		case 3:
+			if !d.is(how, asVarint) {
+				continue
+			}
 			m.Revision = d.uint(how)
 		case 4:
+			if !d.is(how, asFixed64) {
+				continue
+			}
 			m.Modified = int64(d.fixed64(how))
 		case 5:
+			if !d.is(how, asFixed64) {
+				continue
+			}
 			m.Expires = int64(d.fixed64(how))
 		case 6:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Meta = d.bytes(how)
 		case 7:
+			if !d.is(how, asBytes) {
+				continue
+			}
 			m.Stamp = d.bytes(how)
 		default:
 			d.skip(how)
@@ -2358,8 +2763,14 @@ func (m *Response) Decode(b []byte) bool {
 					}
 					m.Batch.IDs = append(m.Batch.IDs, body.text(h))
 				case 3:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.Batch.Cursor = body.uint(h)
 				case 4:
+					if !body.is(h, asBytes) {
+						continue
+					}
 					m.Batch.NextPage = body.text(h)
 				default:
 					body.skip(h)
@@ -2471,8 +2882,14 @@ func (m *Response) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !one.is(h, asBytes) {
+							continue
+						}
 						u.Name = one.text(h)
 					case 2:
+						if !one.is(h, asVarint) {
+							continue
+						}
 						u.Role = one.small(h)
 					default:
 						one.skip(h)
@@ -2512,10 +2929,19 @@ func (m *Response) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !one.is(h, asBytes) {
+							continue
+						}
 						i.Name = one.text(h)
 					case 2:
+						if !one.is(h, asVarint) {
+							continue
+						}
 						i.Role = one.small(h)
 					case 3:
+						if !one.is(h, asBytes) {
+							continue
+						}
 						i.Fingerprint = one.text(h)
 					default:
 						one.skip(h)
@@ -2538,8 +2964,14 @@ func (m *Response) Decode(b []byte) bool {
 				}
 				switch f {
 				case 1:
+					if !body.is(h, asBytes) {
+						continue
+					}
 					m.Stream.Data = body.bytes(h)
 				case 2:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.Stream.Cursor = body.uint(h)
 				default:
 					body.skip(h)
@@ -2560,12 +2992,24 @@ func (m *Response) Decode(b []byte) bool {
 				}
 				switch f {
 				case 1:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.Report.Lines = int64(body.uint(h))
 				case 2:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.Report.Documents = int64(body.uint(h))
 				case 3:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.Report.Indexes = body.u32(h)
 				case 4:
+					if !body.is(h, asVarint) {
+						continue
+					}
 					m.Report.Refused = int64(body.uint(h))
 				case 5:
 					one, ok := body.inner(h)
@@ -2621,16 +3065,34 @@ func (m *Response) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !one.is(h, asVarint) {
+							continue
+						}
 						k.ID = one.uint(h)
 					case 2:
+						if !one.is(h, asBytes) {
+							continue
+						}
 						k.Name = one.text(h)
 					case 3:
+						if !one.is(h, asFixed64) {
+							continue
+						}
 						k.Created = int64(one.fixed64(h))
 					case 4:
+						if !one.is(h, asFixed64) {
+							continue
+						}
 						k.At = int64(one.fixed64(h))
 					case 5:
+						if !one.is(h, asFixed64) {
+							continue
+						}
 						k.Until = int64(one.fixed64(h))
 					case 6:
+						if !one.is(h, asVarint) {
+							continue
+						}
 						k.Bytes = int64(one.uint(h))
 					default:
 						one.skip(h)
@@ -2670,10 +3132,19 @@ func (m *Response) Decode(b []byte) bool {
 					}
 					switch f {
 					case 1:
+						if !one.is(h, asBytes) {
+							continue
+						}
 						e.Name = one.text(h)
 					case 2:
+						if !one.is(h, asFixed64) {
+							continue
+						}
 						e.Created = int64(one.fixed64(h))
 					case 3:
+						if !one.is(h, asVarint) {
+							continue
+						}
 						e.Bytes = int64(one.uint(h))
 					default:
 						one.skip(h)

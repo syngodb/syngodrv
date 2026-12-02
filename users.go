@@ -64,8 +64,10 @@ func (c *Client) PutUser(ctx context.Context, name string, role Role, password s
 		return c.call(ctx, "", false, fill, nil)
 	}
 	// The client's own password: as SetPassword.
-	c.changing.Lock()
-	defer c.changing.Unlock()
+	if err := c.changing.alone(ctx); err != nil {
+		return err
+	}
+	defer c.changing.left()
 	err := c.do(ctx, "", false, fill, nil)
 	if err == nil {
 		c.newPassword(password)
@@ -106,8 +108,10 @@ func (c *Client) Users(ctx context.Context) (users []User, err error) {
 // one, and the client goes on with the old: a program that meets that connects again with the
 // one that is let in.
 func (c *Client) SetPassword(ctx context.Context, old, new string) error {
-	c.changing.Lock()
-	defer c.changing.Unlock()
+	if err := c.changing.alone(ctx); err != nil {
+		return err
+	}
+	defer c.changing.left()
 	err := c.do(ctx, "", false, func(req *wire.Request) {
 		req.Op, req.SetPassword = wire.OpSetPassword, wire.SetPassword{Old: old, New: new}
 	}, nil)

@@ -7,6 +7,7 @@ import (
 	"iter"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/syngodb/syngo"
 	"github.com/syngodb/syngodrv/wire"
@@ -192,6 +193,8 @@ type pulled struct {
 	cursor uint64
 	// own says the connection was taken from the pool for this answer.
 	own bool
+	// ids says the answer is of identifiers, and not of documents.
+	ids bool
 }
 
 // open sends the query and returns its first batch, made into values of the program's own.
@@ -204,7 +207,7 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	p = &pulled{q: q}
+	p = &pulled{q: q, ids: ids}
 	tx := q.c.tx
 	if tx != nil {
 		if tx.cn == nil {
@@ -217,8 +220,10 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 	} else {
 		client := q.c.db.client
 		// Nor does an answer: see Client.changing.
-		client.changing.RLock()
-		defer client.changing.RUnlock()
+		if err = client.changing.pass(ctx); err != nil {
+			return nil, nil, nil, err
+		}
+		defer client.changing.passed()
 		if p.cn, err = client.take(ctx); err != nil {
 			return nil, nil, nil, err
 		}
@@ -230,7 +235,7 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 		return p.cn.exchange(ctx)
 	}
 	err = send()
-	if err != nil && p.own && !p.cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && p.own && !p.cn.fresh && (unsent(err) || (died(err) && ctx.Err() == nil)) {
 		// A connection that died in the pool: a query changes nothing, and is asked again.
 		if p.cn, err = q.c.db.client.again(ctx, p.cn); err != nil {
 			return nil, nil, nil, err
@@ -283,6 +288,9 @@ func (p *pulled) next(ctx context.Context) (docs []*syngo.Document, names []stri
 	}
 	req := p.cn.begin(p.q.c.db.name)
 	req.Op, req.Cursor = wire.OpNext, p.cursor
+	if p.cn.pulls = pullsDocuments; p.ids {
+		p.cn.pulls = pullsIDs
+	}
 	if err := p.cn.exchange(ctx); err != nil {
 		if !p.cn.broken && p.cursor != 0 {
 			// The request for the next part failed and the connection is whole: the request
@@ -312,8 +320,25 @@ func (p *pulled) close() {
 	}
 	req := p.cn.begin(p.q.c.db.name)
 	req.Op, req.Cursor = wire.OpCloseCursor, p.cursor
-	if p.cn.exchange(context.Background()) != nil {
-		p.cn.broken = true
+	// The server is told, and has a moment to say that it heard: one that takes the request
+	// and never answers loses the connection, and whoever gave the answer up is not held. A
+	// server that answers "in a moment" is not silent: it is asked again, for as long as it
+	// goes on answering and half a minute at the most, so that a transaction is not lost to
+	// a rate limit.
+	for began := time.Now(); ; {
+		told, cancel := context.WithTimeout(context.Background(), settle)
+		err := p.cn.exchange(told)
+		cancel()
+		var off putOffError
+		if err != nil && errors.As(err, &off) && !p.cn.broken && time.Since(began) < patient {
+			req = p.cn.begin(p.q.c.db.name)
+			req.Op, req.Cursor = wire.OpCloseCursor, p.cursor
+			continue
+		}
+		if err != nil {
+			p.cn.close()
+		}
+		break
 	}
 	p.cursor = 0
 	if tx != nil {

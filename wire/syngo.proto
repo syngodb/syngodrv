@@ -38,6 +38,9 @@ message Hello {
   oneof login {
     Password password = 5;
   }
+  // The ways of logging in that later versions bring: each is taken out of this line by the
+  // version that defines it.
+  reserved 6 to 15;
 }
 
 message Password {
@@ -45,7 +48,9 @@ message Password {
   string password = 2;
 }
 
-// Welcome is the answer to Hello. Any other answer is an Error, after which the server closes.
+// Welcome is the answer to Hello, in a frame of kind WELCOME. A hello that is refused is
+// answered by a frame of kind RESPONSE under its number, whose Response holds the Error, and
+// the server closes.
 message Welcome {
   // The version both will speak: the highest that both know.
   uint32 protocol = 1;
@@ -88,6 +93,9 @@ message Request {
   // over: a field that changes what a request means. The fields 4 to 9 are kept for the
   // request's own, and 10 to 255 are its kinds.
   uint32 needs = 3;
+  // The fields a later version gives the request itself: each is taken out of this line by
+  // the version that defines it.
+  reserved 4 to 9;
 
   oneof op {
     Ping ping = 10;

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -188,6 +189,16 @@ type address struct {
 	secure, insecure bool
 }
 
+// said is an address as an error names it: as it was given, unless it holds an @. What stands
+// before one is a user and a password to whoever wrote it, however the address reads, and an
+// error never repeats a password.
+func said(text string) string {
+	if strings.Contains(text, "@") {
+		return "the address (not repeated here: it holds an @, and what stands before one may be a password)"
+	}
+	return strconv.Quote(text)
+}
+
 // parse reads an address:
 //
 //	syngodbs://host[:port][/database][?insecure=true]   TCP with TLS
@@ -199,7 +210,10 @@ type address struct {
 func parse(text string) (address, error) {
 	u, err := url.Parse(text)
 	if err != nil {
-		return address{}, fmt.Errorf("syngodrv: the address %q: %w", text, err)
+		// Neither the address nor what the parser says of it is repeated: the parser names
+		// the part it stumbled on, which is the password when a sign in the password is what
+		// it stumbled on.
+		return address{}, fmt.Errorf("syngodrv: %s cannot be read as an address", said(text))
 	}
 	if u.User != nil {
 		return address{}, fmt.Errorf("syngodrv: the address %q names a user: the user and the password are given with Login, never in an address", u.Redacted())
@@ -210,15 +224,15 @@ func parse(text string) (address, error) {
 		where := address{network: "tcp", host: u.Hostname(), database: strings.TrimPrefix(u.Path, "/"), secure: u.Scheme == "syngodbs"}
 		for name, values := range query {
 			if name != "insecure" || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
-				return address{}, fmt.Errorf("syngodrv: the address %q: all that may follow the question mark is insecure=true", text)
+				return address{}, fmt.Errorf("syngodrv: %s: all that may follow the question mark is insecure=true", said(text))
 			}
 			where.insecure = values[0] == "true"
 		}
 		switch {
 		case where.host == "" || u.Fragment != "":
-			return address{}, fmt.Errorf("syngodrv: the address %q is not %s://host[:port][/database]", text, u.Scheme)
+			return address{}, fmt.Errorf("syngodrv: %s is not %s://host[:port][/database]", said(text), u.Scheme)
 		case where.insecure && !where.secure:
-			return address{}, fmt.Errorf("syngodrv: the address %q asks for no TLS (syngodb://) and says a certificate need not be checked: there is none to check", text)
+			return address{}, fmt.Errorf("syngodrv: %s asks for no TLS (syngodb://) and says a certificate need not be checked: there is none to check", said(text))
 		}
 		port := u.Port()
 		if port == "" {
@@ -228,11 +242,11 @@ func parse(text string) (address, error) {
 		return where, nil
 	case "syngodb+unix":
 		if u.Host != "" || u.Path == "" || u.Fragment != "" || len(query) > 1 || (len(query) == 1 && !query.Has("database")) {
-			return address{}, fmt.Errorf("syngodrv: the address %q is not syngodb+unix:///path/to/socket[?database=name]", text)
+			return address{}, fmt.Errorf("syngodrv: %s is not syngodb+unix:///path/to/socket[?database=name]", said(text))
 		}
 		return address{network: "unix", address: socketPath(u.Path, runtime.GOOS == "windows"), database: query.Get("database")}, nil
 	}
-	return address{}, fmt.Errorf("syngodrv: the address %q begins with none of syngodbs://, syngodb:// and syngodb+unix://", text)
+	return address{}, fmt.Errorf("syngodrv: %s begins with none of syngodbs://, syngodb:// and syngodb+unix://", said(text))
 }
 
 // Client is a server, as a program sees it: the databases of the server are reached through it,
@@ -253,7 +267,7 @@ type Client struct {
 	// password, and for reading by every other request while it is under way: the password
 	// is changed when nothing else of the client is on its way to the server, so that no
 	// request meets a session the server has just ended.
-	changing sync.RWMutex
+	changing gate
 	// slots has room for as many connections as the client may keep: whoever wants one takes a
 	// place first, and gives it back with the connection.
 	slots chan struct{}
@@ -298,7 +312,7 @@ func Connect(ctx context.Context, addr string, options ...Option) (*Client, erro
 		return nil, err
 	}
 	if where.database != "" {
-		return nil, fmt.Errorf("syngodrv: the address %q names a database, which Open takes; a client is of the whole server", addr)
+		return nil, fmt.Errorf("syngodrv: %s names a database, which Open takes; a client is of the whole server", said(addr))
 	}
 	return connect(ctx, where, options)
 }
@@ -474,8 +488,10 @@ func (c *Client) Database(name string) *DB { return &DB{client: c, name: name} }
 // it was sent on turns out to be dead.
 func (c *Client) call(ctx context.Context, database string, safe bool, fill func(req *wire.Request), read func(resp *wire.Response)) error {
 	// Not while the client changes its own password: see newPassword.
-	c.changing.RLock()
-	defer c.changing.RUnlock()
+	if err := c.changing.pass(ctx); err != nil {
+		return err
+	}
+	defer c.changing.passed()
 	return c.do(ctx, database, safe, fill, read)
 }
 
@@ -493,7 +509,7 @@ func (c *Client) do(ctx context.Context, database string, safe bool, fill func(r
 	}
 	fill(cn.begin(database))
 	err = cn.exchange(ctx)
-	if err != nil && !cn.fresh && (unsent(err) || (safe && errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && !cn.fresh && (unsent(err) || (safe && died(err) && ctx.Err() == nil)) {
 		// A connection that waited in the pool and is dead: the request never reached the
 		// server, or asked for nothing that could have been done twice. Once more, on a new one.
 		if cn, err = c.again(ctx, cn); err != nil {

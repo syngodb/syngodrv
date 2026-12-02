@@ -160,6 +160,28 @@ wait, and the server stops working on it when that has passed. A context that is
 stops the request: the call returns the context's error, and the connection goes on being
 used.
 
+**No call outlives its context by more than a few seconds, whatever the server does.** A
+server that takes a request and never answers, or that takes nothing of a request while it
+is being sent, loses the connection: the call returns the context's error, and what the
+server did with a write is then not known (`syngo.ErrOutcomeUnknown`). What a program sends
+when it gives something up (the rollback of a transaction, the giving up of an answer it
+does not read to its end) has a few seconds of its own and no more, ten for a backup or a
+restore that is cut; a server that answers "in a moment" meanwhile is asked again, for half
+a minute at the most, so that a transaction is not lost to a rate limit. A connection is made
+and welcomed within half a minute, or within the context's time where that is shorter, and
+a context that is cancelled ends the wait at once.
+
+**What the server answers is held to what was asked.** An answer of another kind than the
+request is answered with, a document with no identifier or no text, identifiers that are not
+one for each document that was sent, a welcome that names limits no server names: each is an
+error that is `syngodrv.ErrProtocol`, the connection is closed and never used again, and the
+request is not sent a second time. A request that the server stopped for a reason of its own
+(it is closing) is an error of the server, and not the program's deadline; a commit that was
+stopped so is rolled back, and its transaction is over.
+
+**An address is never repeated by an error when it holds an `@`**: what stands before one
+may be a password, however the address reads.
+
 ```go
 ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 defer cancel()

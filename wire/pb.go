@@ -22,6 +22,10 @@ const (
 	asFixed64 = 1 // eight bytes, little endian
 	asBytes   = 2 // a length, then that many bytes: texts, bytes, messages
 	asFixed32 = 5 // four bytes, little endian
+	// A group, and the mark that ends it: no message of this protocol is written so, and
+	// one that is, in a field nobody knows, is passed over.
+	asGroup    = 3
+	asGroupEnd = 4
 )
 
 // ErrMessage is returned for what is not a message of the protocol.
@@ -147,6 +151,9 @@ func shut(b []byte, at int) []byte {
 type decoder struct {
 	b   []byte
 	bad bool
+	// field is the number of the field next read last: a group nobody knows is ended by the
+	// mark of that number.
+	field int
 	// bud is what the decoding of the whole message may still take, shared by the decoders of
 	// the messages inside it, or nil when nothing is counted.
 	bud *budget
@@ -192,6 +199,7 @@ func (d *decoder) next() (field int, how byte, ok bool) {
 		d.bad = true
 		return 0, 0, false
 	}
+	d.field = field
 	return field, how, true
 }
 
@@ -312,7 +320,22 @@ func (d *decoder) rest() {
 	}
 }
 
-// skip passes over the value of a field nobody knows.
+// is says whether a field this package knows is written the way it expects. One that is not
+// is passed over as a field nobody knows, and what the message said before it stays: so does
+// the code generated from the definition.
+func (d *decoder) is(how, want byte) bool {
+	if how == want {
+		return true
+	}
+	d.skip(how)
+	return false
+}
+
+// groupDepth is how deep the groups of a field nobody knows may lie in one another: as deep
+// as the code generated from the definition passes them over, and no deeper.
+const groupDepth = 10000
+
+// skip passes over the value of a field nobody knows: the one next read last.
 func (d *decoder) skip(how byte) {
 	switch how {
 	case asVarint:
@@ -336,8 +359,51 @@ func (d *decoder) skip(how byte) {
 			return
 		}
 		d.b = d.b[4:]
+	case asGroup:
+		d.group()
 	default:
 		d.bad = true
+	}
+}
+
+// group passes over a group: fields up to the mark that ends it, which carries the number
+// the group was opened with. No message of this protocol has one, and a later definition may
+// (the editions of Protocol Buffers write a message so). The groups inside it are followed
+// with a list of the numbers that are open, and not by a call for each: what a peer nests
+// costs a number each, and the stack of the program nothing.
+func (d *decoder) group() {
+	var few [16]int
+	open := append(few[:0], d.field)
+	for len(open) > 0 {
+		if len(d.b) == 0 {
+			d.bad = true
+			return
+		}
+		tag := d.varint()
+		field, how := int(tag>>3), byte(tag&7)
+		if d.bad || tag>>3 == 0 || tag>>3 > 1<<29-1 {
+			d.bad = true
+			return
+		}
+		switch how {
+		case asGroup:
+			if len(open) >= groupDepth {
+				d.bad = true
+				return
+			}
+			open = append(open, field)
+		case asGroupEnd:
+			// The mark of another number ends nothing: it is no message.
+			if field != open[len(open)-1] {
+				d.bad = true
+				return
+			}
+			open = open[:len(open)-1]
+		default:
+			if d.skip(how); d.bad {
+				return
+			}
+		}
 	}
 }
 
@@ -349,7 +415,7 @@ func (d *decoder) numbers() (v [6]uint64) {
 		if !ok {
 			return v
 		}
-		if field >= 1 && field <= len(v) {
+		if field >= 1 && field <= len(v) && how == asVarint {
 			v[field-1] = d.uint(how)
 		} else {
 			d.skip(how)

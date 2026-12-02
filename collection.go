@@ -3,6 +3,7 @@ package syngodrv
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"unsafe"
 
 	"github.com/syngodb/syngo"
@@ -116,6 +117,11 @@ func (c *Collection) store(ctx context.Context, mode uint8, doc any, options []s
 			id = resp.Stored[0]
 		}
 	})
+	if err == nil && id == "" && mode != wire.WriteReplace {
+		// A put and an insert are answered with the identifier, which the server may have
+		// chosen; a replace names its document itself, and is answered with none.
+		return "", fmt.Errorf("%w: the server answered a document that was stored with no identifier", ErrProtocol)
+	}
 	return id, err
 }
 
@@ -154,11 +160,17 @@ func (c *Collection) PutMany(ctx context.Context, docs []any, options ...syngo.W
 	}
 	ids := make([]string, 0, len(docs))
 	send := func(in *Collection, part [][]byte) error {
-		return in.call(ctx, false, func(req *wire.Request) {
+		told := 0
+		err := in.call(ctx, false, func(req *wire.Request) {
 			req.Op, req.PutBatch = wire.OpPutBatch, wire.PutBatch{Collection: c.name, Documents: part, Options: writeOf(&stated)}
 		}, func(resp *wire.Response) {
 			ids = append(ids, resp.Stored...)
+			told = len(resp.Stored)
 		})
+		if err == nil && told != len(part) {
+			return fmt.Errorf("%w: the server answered %d documents with %d identifiers", ErrProtocol, len(part), told)
+		}
+		return err
 	}
 	parts := split(texts, c.db.client.room())
 	switch {

@@ -83,12 +83,23 @@ Everything travels in frames. A frame is a header of 13 bytes and a payload:
   but the last with the flag set. A frame is at most 1 MiB (64 KiB before the login), so that
   no connection holds more than that for a peer that has said nothing useful yet. A whole
   message is at most what `Welcome` says, which follows the server's limit for a document.
+  (This driver believes a welcome that says a frame of 1 KiB to 1 MiB and a message of 1 KiB
+  to 1 GiB, and refuses any other.)
+- **A hello is one message of 64 KiB at the most**, whatever the way of logging in. A longer
+  one is answered `TOO_LARGE` and the connection is closed: a way of logging in that is added
+  later, and whose proof is longer, reads that from a server of before as "not known here".
 - **Such a message is announced.** Before its frames goes one more, of the same kind and
   number and with the flag set, whose payload is the length of the whole message: 8 bytes, big
   endian. The reader knows what is coming before it has taken any of it: a message longer than
   it accepts is refused there, and a server that has no room for a large request leaves it in
   the network until it has. The frames that follow hold exactly what was announced: more, or
-  less, is not a message.
+  less, is not a message. Nor is a length of zero, or a frame that says it goes on and holds
+  nothing. A message that would fit in one frame may be announced and sent in several. One
+  that is announced longer than `Welcome` allows is answered `TOO_LARGE` and the session is
+  closed: nothing of it is read, so nothing can follow it. A client that goes on sending
+  while it is closed may not read that answer (some systems throw away what arrived before
+  a connection was reset): it then reads only that the connection ended. A frame whose
+  header says more than a megabyte is no frame at all, and is answered by nothing.
 - **A request that is announced and not taken is answered once it has passed.** When the user
   may not send a request so long, or no room came for it in time, the server reads the frames
   of the message, keeps none of them, and then answers with the reason (`TOO_LARGE`, `BUSY`):
@@ -96,10 +107,15 @@ Everything travels in frames. A frame is a header of 13 bytes and a payload:
   come: a client that is cut off while it still sends never reads what it was told. The
   message has as long to pass as a session may stay silent, and its frames are held to what
   was announced: a session that sends less, more, or too slowly is closed.
-- **Request numbers** are chosen by the client, each greater than the one before. An answer
-  carries the number of its request. A number is eight bytes: a connection does not run out
-  of them, however long it lives and however much it is asked.
-- A frame that is not one of these, or that comes out of turn, ends the session. The kind is
+- **Request numbers** are chosen by the client: the first is 1 or more, and each is greater
+  than the one before. **0 is the number of no request.** An answer carries the number of its
+  request. A number is eight bytes: a connection does not run out of them, however long it
+  lives and however much it is asked. The number of the `HELLO` frame is the client's choice
+  as well and is carried by its answer; it is not a request's, and the first request need
+  not be greater than it (this driver numbers its hello 0).
+- A frame that is not one of these, or that comes out of turn, ends the session: so the
+  server holds a client. (This driver passes over an answer under a number it does not wait
+  for, and holds every answer it takes to the kind its request is answered with.) The kind is
   the low seven bits of its byte, and only the five kinds above are ever sent in version 1:
   another kind, like another flag, comes with another version.
 
@@ -111,10 +127,13 @@ Everything travels in frames. A frame is a header of 13 bytes and a payload:
    is no failed login: the client says how it proves who it is before it knows what the
    server speaks, so a way that is added later must be told from a wrong password by a
    server of before. The fields 5 to 15 of `Hello` are the ways of logging in, and 5 is the
-   password.
+   password. Such a hello is answered so before anything else of it is looked at, a
+   certificate that was shown with it included.
 2. The server answers `Welcome`: the version both will speak, the role of the session, and the
    limits the client must keep to (frame, message, idle time, open answers, and the length of
-   a request when the role allows less than a message). Or it answers an error and closes.
+   a request when the role allows less than a message). Or it answers an error and closes:
+   a frame of kind `RESPONSE`, under the number of the hello, whose `Response` holds the
+   `Error`. Where the error names a version of the protocol, it does so in its words.
 3. Requests and answers follow, one at a time.
 
 - **The role is read at every request**, a `Commit` included. A user whose role changes loses
@@ -175,7 +194,9 @@ that serves the request rightly, and a server that speaks a lower one on the ses
 what is added later and must not be passed over: a field that changes what a request means
 (a write that is made only if something holds) would be ignored by a server of before, and
 the request served as if it were not there. Such a request carries the version that brought
-the field, and a server of before refuses it instead.
+the field, and a server of before refuses it instead. It does so also for a request that it
+cannot read at all, as far as it can read what the request needs: a later version may change
+what a request holds, and the session of such a request goes on like any other.
 
 Every request but those of the last three rows names its database. **A database is made on
 purpose**, with `EnsureDatabase`: one that is only named is answered `NO_DATABASE`.
@@ -478,6 +499,15 @@ As Protocol Buffers writes them, fields in the order of their numbers. This driv
 reads them with code written by hand (package `wire`), which a test holds to the code generated
 from `syngo.proto`: over messages made at random, what either writes the other reads as the same
 message. A driver in another language can use whatever its Protocol Buffers library generates.
+
+A field nobody knows is passed over however it is written, a group included, and so is a
+field that is known and is written another way than its definition says: what the message
+said before it stays. No message of version 1 is written with a group. A group is ended by
+the mark of the number it was opened with, and groups lie in one another ten thousand deep
+at the most: anything else is no message, as for the generated code. Three things nobody
+writes are read differently by the two codes, and are not part of the promise: a number
+that does not fit the bits of its field, a field that holds a message and comes twice, and a
+kind of request nobody knows that follows one that is known in the same message.
 
 ## Settled in Phase 3
 

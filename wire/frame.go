@@ -123,6 +123,16 @@ func (r *Reader) Pending() int { return r.to - r.from }
 // a large message. A reader that gave its memory back begins again with a little.
 func (r *Reader) Held() int { return cap(r.buf) + cap(r.whole) }
 
+// Forget wipes what the reader holds of the messages it has handed out: the frames a message
+// came in lie in the reader's own memory, where wiping the message does not reach them. It is
+// for whoever read a message that may hold a secret. What was read ahead and not handed out
+// yet stays.
+func (r *Reader) Forget() {
+	clear(r.buf[:r.from])
+	clear(r.buf[r.to:cap(r.buf)])
+	clear(r.whole[:cap(r.whole)])
+}
+
 // Release gives back the memory the reader holds, unless something that was read waits in it.
 func (r *Reader) Release() {
 	if r.from == r.to && !r.midway && r.sided == 0 {
@@ -140,7 +150,8 @@ func (r *Reader) Midway() bool { return r.midway }
 // copies it.
 //
 // An error is the connection's (io.EOF when the peer closed it between two messages), ErrFrame
-// or ErrTooLarge: after any of them the connection is of no further use. Or it is what
+// or ErrTooLarge: after any of them the connection is of no further use. ErrTooLarge comes with
+// the kind and the number of the message that is too large, which was not read. Or it is what
 // Announce returned: after ErrRefused the message has passed, and the next is read.
 func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 	if r.sided > 0 {
@@ -188,8 +199,9 @@ func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 	announced := binary.BigEndian.Uint64(payload)
 	r.announced = announced
 	if announced > uint64(r.message) {
-		// Refused before any of it is read.
-		return 0, 0, nil, ErrTooLarge
+		// Refused before any of it is read. Whose message it was is told with the error, so
+		// that its reader can say why before it closes.
+		return kind, number, nil, ErrTooLarge
 	}
 	if announced == 0 {
 		return 0, 0, nil, ErrFrame
@@ -198,6 +210,9 @@ func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 		if err := r.Announce(int(announced)); err != nil {
 			if err == ErrRefused {
 				if gone := r.drop(kind, number, announced); gone != nil {
+					if gone == ErrTooLarge {
+						return kind, number, nil, gone
+					}
 					return 0, 0, nil, gone
 				}
 			}
@@ -213,6 +228,11 @@ func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 		if k, n, payload, last, err = r.one(); err != nil {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
+			}
+			if err == ErrTooLarge {
+				// A frame of the message that is larger than a frame may be: told with the
+				// kind and the number of the message, as wherever a message is too large.
+				return kind, number, nil, err
 			}
 			return 0, 0, nil, err
 		}
@@ -289,7 +309,7 @@ func (r *Reader) one() (kind byte, number uint64, payload []byte, last bool, err
 		if int64(size) > MaxFrame {
 			return 0, 0, nil, false, ErrFrame
 		}
-		return 0, 0, nil, false, ErrTooLarge
+		return kind, number, nil, false, ErrTooLarge
 	}
 	switch {
 	case r.midway && uint64(len(r.whole))+uint64(size) > r.announced:
@@ -304,7 +324,7 @@ func (r *Reader) one() (kind byte, number uint64, payload []byte, last bool, err
 	if last && !r.midway {
 		// A message in one frame: its length is known now, and nothing of it need be read yet.
 		if int(size) > r.message {
-			return 0, 0, nil, false, ErrTooLarge
+			return kind, number, nil, false, ErrTooLarge
 		}
 		if r.Announce != nil && int(size) > r.Over {
 			if err = r.Announce(int(size)); err != nil {

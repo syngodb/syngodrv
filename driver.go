@@ -195,8 +195,10 @@ func (db *DB) beginOn(ctx context.Context, cn *conn, readOnly, again bool) (*Tx,
 	if pooled {
 		// A transaction does not begin on a connection of a password that is being changed:
 		// see Client.changing.
-		c.changing.RLock()
-		defer c.changing.RUnlock()
+		if err := c.changing.pass(ctx); err != nil {
+			return nil, err
+		}
+		defer c.changing.passed()
 		var err error
 		if cn, err = c.take(ctx); err != nil {
 			return nil, err
@@ -208,7 +210,7 @@ func (db *DB) beginOn(ctx context.Context, cn *conn, readOnly, again bool) (*Tx,
 	}
 	fill()
 	err := cn.exchange(ctx)
-	if err != nil && pooled && !cn.fresh && (unsent(err) || (errors.Is(err, errUnanswered) && ctx.Err() == nil)) {
+	if err != nil && pooled && !cn.fresh && (unsent(err) || (died(err) && ctx.Err() == nil)) {
 		// A connection that died in the pool. A transaction that began and was never heard of
 		// again ends with its connection: beginning another is safe.
 		if cn, err = c.again(ctx, cn); err != nil {
@@ -312,18 +314,27 @@ func (tx *Tx) end(ctx context.Context, op wire.Op) error {
 	cn.begin(tx.db.name).Op = op
 	if op == wire.OpRollback {
 		// A rollback is not to wait on a context that may be over already: it is what a program
-		// does when it gives up.
-		ctx = context.WithoutCancel(ctx)
+		// does when it gives up. It has a moment of its own, and no more: a server that takes
+		// it and never answers loses the connection, which rolls back as well.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), settle)
+		defer cancel()
 	}
 	err := cn.exchange(ctx)
-	if err != nil && !cn.broken && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		// The program's context ended, perhaps before the request left: the session may still
-		// be in the transaction, and its connection must not go back to the pool that way. A
-		// rollback settles it; a session that is in no transaction takes it as nothing.
+	if err != nil && op == wire.OpRollback && !cn.broken && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		cn.close()
+	}
+	if err != nil && !cn.broken && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || stopped(err)) {
+		// The program's context ended, perhaps before the request left, or the server
+		// stopped the commit with nothing done: the session may still be in the transaction,
+		// and its connection must not go back to the pool that way. A rollback settles it; a
+		// session that is in no transaction takes it as nothing.
 		cn.begin(tx.db.name).Op = wire.OpRollback
-		if cn.exchange(context.WithoutCancel(ctx)) != nil {
+		settled, cancel := context.WithTimeout(context.WithoutCancel(ctx), settle)
+		if cn.exchange(settled) != nil {
 			cn.close()
 		}
+		cancel()
 	}
 	if tx.keep && op == wire.OpCommit && !cn.broken && errors.Is(err, syngo.ErrConflict) {
 		tx.cn, tx.lost = nil, cn
