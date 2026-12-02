@@ -432,7 +432,12 @@ func TestCover10IAFieldCutShortIsNoMessage(t *testing.T) {
 // condition and the fields of an index in a request, and in an answer the identifiers, the
 // names, the indexes and the figures.
 func TestCover10IEveryListOfAMessageIsHeldToItsRoom(t *testing.T) {
-	const many, room = 100, 1000
+	// A room is counted in what its elements take on this machine. The smallest element of
+	// these lists is a string, two words: so the room that is too small is one word for each
+	// (800 bytes where a word is eight, 400 where it is four), and what is counted in a large
+	// room is two words for each at the least.
+	const word = 4 << (^uintptr(0) >> 63)
+	const many, room = 100, 100 * word
 	nothings := func(field int) []byte {
 		var b []byte
 		for i := 0; i < many; i++ {
@@ -452,7 +457,7 @@ func TestCover10IEveryListOfAMessageIsHeldToItsRoom(t *testing.T) {
 			t.Errorf("%s, %d of them in a room of %d bytes: read, or not refused as too large (over %v, used %d)", name, many, room, small.Over, small.Used)
 		}
 		large := Request{Room: 1 << 20}
-		if !large.Decode(msg) || large.Over || large.Used < many*16 {
+		if !large.Decode(msg) || large.Over || large.Used < many*2*word {
 			t.Errorf("%s, %d of them in a large room: not read, or not counted (over %v, used %d)", name, many, large.Over, large.Used)
 		}
 	}
