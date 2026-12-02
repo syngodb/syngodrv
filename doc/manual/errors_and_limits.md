@@ -57,6 +57,7 @@ the very error the embedded library would have returned.
 | `syngodrv.ErrNoKept` | nothing is kept under that number |
 | `syngodrv.ErrUnsupported` | the server does not know the request: it is older than the driver |
 | `syngodrv.ErrProtocol` | the server and the driver do not understand each other: what answers at that address is no SyngoDB Server 7 |
+| `syngodrv.ErrTooManyAnswers` | one answer too many is being read at once inside a transaction: a transaction is one session, which has so many answers open and no more (`limits.answers`). Read fewer at once, or one to its end before the next |
 | `syngodrv.ErrServer` | the server failed to serve the request; its log says more |
 
 An error that only a server reports is a `*syngodrv.ServerError`, whose `Message` is what the
@@ -105,7 +106,7 @@ here by its key in the server's configuration. The SyngoDB Server manual says ho
 | An answer | none: it is as long as it is |
 | Documents in one page | 10,000 (`limits.page`): a page asked for with more is refused with `syngo.ErrTooLarge` |
 | Conditions combined in one another (`And`, `Or`, parentheses) | 200 deep (`syngo.MaxCondDepth`). It is the depth that is bounded, not the number |
-| Answers one connection has open at once | 16 (`limits.answers`) |
+| Answers one connection has open at once | 16 (`limits.answers`); one more inside a transaction is `syngodrv.ErrTooManyAnswers` |
 | An answer nobody pulls further | given up after 5 minutes (`limits.answer_idle`), then `syngodrv.ErrStale` |
 
 ### Transactions

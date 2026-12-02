@@ -2218,6 +2218,11 @@ type Hello struct {
 	HasPassword bool
 	User        string
 	Password    string
+	// Ticket is what the welcome of an earlier login with this password gave (Welcome.Ticket),
+	// when the client has one: with it the login does not wait behind the failed logins of
+	// its address. It is no proof of anything: the password is checked all the same. (Bytes,
+	// kept in a string: nobody reads into them.)
+	Ticket string
 	// OtherLogin says, of a hello that was read, that it carries a way of logging in this
 	// package does not know: one of the fields kept for them (LoginFieldFirst to
 	// LoginFieldLast). The client says how it proves who it is before it knows what the
@@ -2246,6 +2251,12 @@ type Welcome struct {
 	// user has at the welcome, when that is less than MaxMessage: a user who may only read
 	// sends no long request. Zero says MaxMessage.
 	MaxRequest uint64
+	// Ticket is given to a session that logged in with a password: a client shows it with
+	// that password when it opens more connections (Hello.Ticket), and those do not wait
+	// behind the failed logins of their address. It holds until the user is given another
+	// password or the server starts again, and is of no use without the password. (Bytes,
+	// kept in a string.)
+	Ticket string
 }
 
 // Append appends the message to b.
@@ -2259,6 +2270,7 @@ func (m *Hello) Append(b []byte) []byte {
 		b, at = open(b, 5)
 		b = putString(b, 1, m.User)
 		b = putString(b, 2, m.Password)
+		b = putString(b, 3, m.Ticket)
 		b = shut(b, at)
 	}
 	return b
@@ -2299,7 +2311,7 @@ func (m *Hello) Decode(b []byte) bool {
 			if !ok {
 				continue
 			}
-			m.HasPassword, m.User, m.Password = true, "", ""
+			m.HasPassword, m.User, m.Password, m.Ticket = true, "", "", ""
 			for {
 				f, h, ok := body.next()
 				if !ok {
@@ -2316,6 +2328,12 @@ func (m *Hello) Decode(b []byte) bool {
 						continue
 					}
 					m.Password = body.text(h)
+				case 3:
+					if !body.is(h, asBytes) {
+						continue
+					}
+					// Its own memory: the message a hello lay in is wiped once it was read.
+					m.Ticket = string(body.bytes(h))
 				default:
 					body.skip(h)
 				}
@@ -2339,7 +2357,8 @@ func (m *Welcome) Append(b []byte) []byte {
 	b = putUint(b, 5, m.MaxMessage)
 	b = putUint(b, 6, uint64(m.IdleSeconds))
 	b = putUint(b, 7, uint64(m.MaxCursors))
-	return putUint(b, 8, m.MaxRequest)
+	b = putUint(b, 8, m.MaxRequest)
+	return putString(b, 9, m.Ticket)
 }
 
 // Decode reads the message from b and reports whether b is one.
@@ -2392,6 +2411,11 @@ func (m *Welcome) Decode(b []byte) bool {
 				continue
 			}
 			m.MaxRequest = d.uint(how)
+		case 9:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Ticket = string(d.bytes(how))
 		default:
 			d.skip(how)
 		}

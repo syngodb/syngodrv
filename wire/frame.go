@@ -124,7 +124,9 @@ func (r *Reader) Pending() int { return r.to - r.from }
 func (r *Reader) Held() int { return cap(r.buf) + cap(r.whole) }
 
 // Forget wipes what the reader holds of the messages it has handed out: the frames a message
-// came in lie in the reader's own memory, where wiping the message does not reach them. It is
+// came in lie in the reader's own memory, where wiping the message does not reach them. (The
+// memory the reader grew out of, or let go of, was wiped when it left it: see fill, Next and
+// pass.) It is
 // for whoever read a message that may hold a secret. What was read ahead and not handed out
 // yet stays.
 func (r *Reader) Forget() {
@@ -160,6 +162,7 @@ func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 		back := make([]byte, max(first, r.sided+r.to-r.from))
 		n := copy(back, r.side[:r.sided])
 		n += copy(back[n:], r.buf[r.from:r.to])
+		clear(r.buf[:cap(r.buf)])
 		r.buf, r.from, r.to, r.sided = back, 0, n, 0
 	}
 	if r.small >= patience {
@@ -170,9 +173,11 @@ func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 				small = make([]byte, first)
 				copy(small, r.buf[r.from:r.to])
 			}
+			clear(r.buf[:cap(r.buf)])
 			r.buf, r.from, r.to = small, 0, left
 		}
 		if cap(r.whole) > keep {
+			clear(r.whole[:cap(r.whole)])
 			r.whole = nil
 		}
 	}
@@ -244,6 +249,15 @@ func (r *Reader) Next() (kind byte, number uint64, payload []byte, err error) {
 		if uint64(len(r.whole)+len(payload)) > announced {
 			// More than was announced is no message: its reader made room for what it was told.
 			return 0, 0, nil, ErrFrame
+		}
+		if need := len(r.whole) + len(payload); need > cap(r.whole) {
+			// The message moves to a larger memory, and the one it grew out of is wiped:
+			// left to append, each memory it grew out of would hold its beginning.
+			// Twice as large, and never larger than the message was announced to be.
+			grown := make([]byte, len(r.whole), min(max(need, 2*cap(r.whole)), int(announced)))
+			copy(grown, r.whole)
+			clear(r.whole[:cap(r.whole)])
+			r.whole = grown
 		}
 		r.whole = append(r.whole, payload...)
 	}
@@ -373,8 +387,12 @@ func (r *Reader) fill(n int) error {
 				r.to = copy(r.buf, r.buf[r.from:r.to])
 				r.from = 0
 			} else {
+				// The room that is left behind holds what was read into it: it is wiped
+				// before it is let go, so that nothing a message held lies in memory nobody
+				// holds any more (see Forget, which reaches only the room the reader has).
 				grown := make([]byte, want)
 				r.to = copy(grown, r.buf[r.from:r.to])
+				clear(r.buf[:cap(r.buf)])
 				r.buf, r.from = grown, 0
 			}
 		}
@@ -467,9 +485,13 @@ func (r *Reader) pass(n int) error {
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
+			clear(room)
 			return err
 		}
 	}
+	// What passed is kept nowhere: the room it passed through is wiped, the reader's own or
+	// one made for it.
+	clear(room)
 	return nil
 }
 

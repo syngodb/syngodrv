@@ -60,7 +60,9 @@ func (c *Client) PutUser(ctx context.Context, name string, role Role, password s
 	fill := func(req *wire.Request) {
 		req.Op, req.PutUser = wire.OpPutUser, wire.PutUser{Name: name, Role: uint8(role), Password: password}
 	}
-	if user, _, has, _ := c.login(); password == "" || !has || !strings.EqualFold(user, name) {
+	// The client's own user, by the server's rule for names: two that differ in the case of
+	// their letters are one, and nothing else is (the long s is no s to the server).
+	if user, _, has, _ := c.login(); password == "" || !has || strings.ToLower(user) != strings.ToLower(name) {
 		return c.call(ctx, "", false, fill, nil)
 	}
 	// The client's own password: as SetPassword.
@@ -143,6 +145,38 @@ func (c *Client) login() (user, password string, has bool, epoch uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.cfg.user, c.cfg.password, c.cfg.hasLogin, c.epoch
+}
+
+// ticketMost is the longest ticket a client keeps and shows.
+const ticketMost = 256
+
+// shown is the ticket the client shows with the password of that epoch, when a welcome gave
+// it one: see ticketed.
+func (c *Client) shown(epoch uint64) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ticketOf != epoch {
+		return ""
+	}
+	return c.ticket
+}
+
+// ticketed keeps the ticket a welcome gave a connection that logged in with the password of
+// that epoch. The connections the client opens from here on show it with the password, and
+// the server does not hold them behind the failed logins of the client's address: a pool that
+// grows is told from whoever guesses passwords from the same machine. It is the server's to
+// read and nobody else's, and is of no use without the password.
+func (c *Client) ticketed(ticket string, epoch uint64) {
+	// A ticket is a few bytes (this server's is 32). One that is long is kept by nobody: shown
+	// in every hello, it would make each of them too long to be taken.
+	if ticket == "" || len(ticket) > ticketMost {
+		return
+	}
+	c.mu.Lock()
+	if epoch == c.epoch {
+		c.ticket, c.ticketOf = ticket, epoch
+	}
+	c.mu.Unlock()
 }
 
 // Identity is an identity of the server as Identities lists them: a client the server knows by

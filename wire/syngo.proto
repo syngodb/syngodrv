@@ -46,6 +46,13 @@ message Hello {
 message Password {
   string user = 1;
   string password = 2;
+  // What the welcome of an earlier login with this password gave (Welcome.ticket), when the
+  // client has one. A login that shows it does not wait behind the failed logins of its
+  // address: the connections a program opens after its first are told from the guesses of
+  // whoever shares its address. It proves nothing: the password is checked all the same, and
+  // a server that does not know the ticket, or was started again since, checks the login as
+  // one that shows none.
+  bytes ticket = 3;
 }
 
 // Welcome is the answer to Hello, in a frame of kind WELCOME. A hello that is refused is
@@ -68,6 +75,11 @@ message Welcome {
   // Like the role it is for the client to know, and the server holds every request to what
   // the user may at that moment.
   uint64 max_request = 8;
+  // Given to a session that logged in with a password, for the client to show with that
+  // password when it opens more connections (Password.ticket). It holds until the user is
+  // given another password or the server starts again. Not set for a session that came in
+  // with a certificate, and by a server that gives none.
+  bytes ticket = 9;
 }
 
 enum Role {

@@ -351,7 +351,7 @@ func TestCover10JOneAnswerTooManyInATransactionIsRefusedBeforeItIsSent(t *testin
 	if !reached {
 		t.Fatal("the test did not get to its third answer")
 	}
-	if !errors.Is(refused, errTooManyAnswers) {
+	if !errors.Is(refused, ErrTooManyAnswers) {
 		t.Errorf("the third answer of a transaction that may read two at once says: %v", refused)
 	}
 	if s.saw(wire.OpQuery) != 2 {

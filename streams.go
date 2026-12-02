@@ -310,7 +310,12 @@ func (c *Client) upload(ctx context.Context, r io.Reader, imports bool, begin fu
 				return failed(fmt.Errorf("%w: the server answered a part of a restore with the report of an import", ErrProtocol), false)
 			}
 			if did := report(); did != nil {
-				// An import that stopped at a line: it is over.
+				// An import that stopped at a line: it is over. A report that names no line
+				// is no such thing: the rest was not sent, and nothing says it was imported.
+				if did.Stopped.Line <= 0 {
+					cn.broken = true
+					return failed(fmt.Errorf("%w: the server ended an import before it was sent, with a report that names no line it stopped at", ErrProtocol), false)
+				}
 				c.give(cn)
 				return did, nil
 			}

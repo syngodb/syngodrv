@@ -321,7 +321,10 @@ func (tx *Tx) end(ctx context.Context, op wire.Op) error {
 		defer cancel()
 	}
 	err := cn.exchange(ctx)
-	if err != nil && op == wire.OpRollback && !cn.broken && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	if err != nil && op == wire.OpRollback && !cn.broken {
+		// A rollback that was not answered "done", for whatever reason: nobody said that
+		// the transaction is over, and the connection does not go back to the pool with it.
+		// The server rolls back what a session that ends had open.
 		cn.close()
 	}
 	if err != nil && !cn.broken && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || stopped(err)) {

@@ -132,6 +132,9 @@ type config struct {
 	certFile, keyFile, authority string
 	pool                         int
 	program                      string
+	// message is the longest message the client takes or sends, when the program says one:
+	// see MaxMessage.
+	message int64
 }
 
 // Login is the user and the password the client logs in with. They are given here and never in
@@ -168,6 +171,15 @@ func CertificateNotVerified() Option { return func(c *config) { c.unverified = t
 // and at least 16.
 func Connections(n int) Option { return func(c *config) { c.pool = n } }
 
+// MaxMessage is the longest message, in bytes, the client takes from the server or sends to
+// it, where the server allows as much: a gibibyte unless this says otherwise. A server says in
+// its welcome how long a message may be, which follows the largest document it stores; the
+// client holds itself to the smaller of the two, so that a peer that is no honest server
+// cannot have it take memory without bound. It is raised for a server that stores documents
+// larger than a gibibyte. It is never less than a megabyte, whatever is said here: what the
+// client sends in parts (an import, a restore, documents stored together) is cut for that.
+func MaxMessage(bytes int64) Option { return func(c *config) { c.message = bytes } }
+
 // Program names the program to the server, for its log.
 func Program(name string) Option { return func(c *config) { c.program = name } }
 
@@ -189,12 +201,17 @@ type address struct {
 	secure, insecure bool
 }
 
-// said is an address as an error names it: as it was given, unless it holds an @. What stands
-// before one is a user and a password to whoever wrote it, however the address reads, and an
-// error never repeats a password.
+// said is an address as an error names it: as it was given, but for what may be a password.
+// What stands before an @ is a user and a password to whoever wrote it, however the address
+// reads, and so may be what follows a question mark: neither is repeated by an error.
 func said(text string) string {
 	if strings.Contains(text, "@") {
 		return "the address (not repeated here: it holds an @, and what stands before one may be a password)"
+	}
+	// Nor what follows a question mark: it is where the addresses of other databases carry
+	// a password.
+	if at := strings.IndexByte(text, '?'); at >= 0 {
+		return strconv.Quote(text[:at]+"?") + " (what follows the question mark is not repeated here)"
 	}
 	return strconv.Quote(text)
 }
@@ -263,6 +280,10 @@ type Client struct {
 	// epoch counts the passwords the client has logged in with: a connection that came in with
 	// one before the last is not used again (see newPassword).
 	epoch uint64
+	// ticket is what a welcome gave a connection that logged in with the password of the
+	// epoch ticketOf (see ticketed).
+	ticket   string
+	ticketOf uint64
 	// changing is held, for writing, by the request that gives the client's own user another
 	// password, and for reading by every other request while it is under way: the password
 	// is changed when nothing else of the client is on its way to the server, so that no

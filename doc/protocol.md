@@ -85,9 +85,11 @@ Everything travels in frames. A frame is a header of 13 bytes and a payload:
   message is at most what `Welcome` says, which follows the server's limit for a document.
   (This driver believes a welcome that says a frame of 1 KiB to 1 MiB and a message of 1 KiB
   to 1 GiB, and refuses any other.)
-- **A hello is one message of 64 KiB at the most**, whatever the way of logging in. A longer
-  one is answered `TOO_LARGE` and the connection is closed: a way of logging in that is added
-  later, and whose proof is longer, reads that from a server of before as "not known here".
+- **A hello is one message of 64 KiB at the most**, whatever the way of logging in: so much
+  and no more is what a stranger can have a server hold for a connection that has proved
+  nothing. A longer one is answered `TOO_LARGE` and the connection is closed. A way of
+  logging in that is added later, and whose proof is longer, sends the rest in messages
+  after the hello, which the version that brings it defines.
 - **Such a message is announced.** Before its frames goes one more, of the same kind and
   number and with the flag set, whose payload is the length of the whole message: 8 bytes, big
   endian. The reader knows what is coming before it has taken any of it: a message longer than
@@ -96,10 +98,10 @@ Everything travels in frames. A frame is a header of 13 bytes and a payload:
   less, is not a message. Nor is a length of zero, or a frame that says it goes on and holds
   nothing. A message that would fit in one frame may be announced and sent in several. One
   that is announced longer than `Welcome` allows is answered `TOO_LARGE` and the session is
-  closed: nothing of it is read, so nothing can follow it. A client that goes on sending
-  while it is closed may not read that answer (some systems throw away what arrived before
-  a connection was reset): it then reads only that the connection ended. A frame whose
-  header says more than a megabyte is no frame at all, and is answered by nothing.
+  closed: nothing of it is read, so nothing can follow it. The server ends its own side
+  first and gives the client two seconds to read the answer and to close, passing over what
+  still comes: a client that is still sending reads it on every system. A frame whose header
+  says more than a megabyte is no frame at all, and is answered by nothing.
 - **A request that is announced and not taken is answered once it has passed.** When the user
   may not send a request so long, or no room came for it in time, the server reads the frames
   of the message, keeps none of them, and then answers with the reason (`TOO_LARGE`, `BUSY`):
@@ -148,16 +150,26 @@ Everything travels in frames. A frame is a header of 13 bytes and a payload:
 - **Keep alive.** A session silent for longer than `Welcome` says is closed. `Ping` is a
   request like any other, and is how a pool keeps an idle connection and learns that one died.
   A `CANCEL` frame is not the session speaking, and does not count.
-- **A failed login** is answered after a delay that grows, never by locking anyone out. The
-  delay is counted for the address the logins come from (for an address of IPv6, its network
-  of 64 bits): 100 ms after one failure, twice as long after each more, 5 seconds at most, and
-  forgotten a minute after the last.
+- **After a failed login, the next logins of its address wait**, a delay that grows; no user
+  and no address is ever closed. The delay is counted for the address the logins come from
+  (for an address of IPv6, its network of 64 bits): 100 ms after one failure, twice as long
+  after each more, 5 seconds at most, and forgotten a minute after the last. The failed login
+  itself is answered as soon as it was checked.
 - **The logins of such an address wait one after the other**, each one delay after the one
   before: an address has one password checked every delay, however many connections it
   opens. A login whose turn lies further ahead than a connection has to say who it is, is
   answered `BUSY` at once.
-- **A password that was right a moment ago waits for none of this**: the connections of a
-  program that is logged in are not held up by whoever guesses from the same address.
+- **A login that shows a ticket waits for none of this.** `Welcome` gives a session that
+  logged in with a password a ticket (field 9), and a client shows it with that password
+  when it opens more connections (field 3 of the password in `Hello`): the connections of a
+  program that is logged in are told from the guesses of whoever shares its address, and
+  are not held up by them. A client that shows none, or one the server does not know (it was
+  started again, the user was given another password), is served like any login: it waits
+  its turn, and its welcome gives it a ticket. The ticket proves nothing: the password is
+  checked all the same. It is bytes that mean something to the server that gave them and to
+  nobody else, the same for every session of the user while the password stays. A client
+  keeps it in memory only, with the password it belongs to. A server may give none. A ticket
+  is 256 bytes at the most (this server's is 32): a client keeps no longer one.
 - **Passwords are checked a few at a time.** A login that could not be looked at within the
   time a connection has to say who it is (10 seconds) is answered `BUSY`.
 - **An answer must be taken.** A client that takes no part of an answer for 30 seconds loses
@@ -487,7 +499,7 @@ version it was welcomed with.
 
 | Where | Kept |
 | --- | --- |
-| `Hello` | fields 5 to 15 are the ways of logging in (5 is the password); 16 and up are free |
+| `Hello` | fields 5 to 15 are the ways of logging in (5 is the password, whose own fields are the user, the password and the ticket); 16 and up are free |
 | `Request` | fields 1 to 9 are the request's own (1 the time, 2 the database, 3 `needs`); 10 to 255 are the kinds of request |
 | The kinds of frame | 6 to 127 |
 | The byte of the kind | the high bit says the message goes on; no other flag is defined |
@@ -503,8 +515,9 @@ message. A driver in another language can use whatever its Protocol Buffers libr
 A field nobody knows is passed over however it is written, a group included, and so is a
 field that is known and is written another way than its definition says: what the message
 said before it stays. No message of version 1 is written with a group. A group is ended by
-the mark of the number it was opened with, and groups lie in one another ten thousand deep
-at the most: anything else is no message, as for the generated code. Three things nobody
+the mark of the number it was opened with, and ten thousand groups at the most lie inside
+one: anything else is no message, as for the code Go generates from the definition, which
+this reader was measured against. Three things nobody
 writes are read differently by the two codes, and are not part of the promise: a number
 that does not fit the bits of its field, a field that holds a message and comes twice, and a
 kind of request nobody knows that follows one that is known in the same message.

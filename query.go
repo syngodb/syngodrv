@@ -180,8 +180,11 @@ func (q *Query) ask(ctx context.Context, answer wire.Answer, change bool, size i
 	return q.c.call(ctx, !change, func(req *wire.Request) { req.Op, req.Query = wire.OpQuery, *m }, read)
 }
 
-// errTooManyAnswers is returned for one answer too many pulled at once inside a transaction.
-var errTooManyAnswers = errors.New("syngodrv: too many answers are being read at once in one transaction")
+// ErrTooManyAnswers is returned for one answer too many read at once inside a transaction: a
+// session has only so many answers open (the server says how many), and a transaction is one
+// session. A program that meets it reads fewer answers at once, or reads one to its end
+// before it begins the next.
+var ErrTooManyAnswers = errors.New("syngodrv: too many answers are being read at once in one transaction")
 
 // pulled is an answer that is being pulled from the server, a batch at a time. Outside a
 // transaction it keeps a connection of the pool to itself until it ends; inside one it is one
@@ -195,6 +198,9 @@ type pulled struct {
 	own bool
 	// ids says the answer is of identifiers, and not of documents.
 	ids bool
+	// left is how many documents the answer may still hold, by the limit the program gave
+	// it, or -1 for no limit of the program's.
+	left int64
 }
 
 // open sends the query and returns its first batch, made into values of the program's own.
@@ -207,14 +213,18 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	p = &pulled{q: q, ids: ids}
+	p = &pulled{q: q, ids: ids, left: -1}
+	if q.limited {
+		// What the program limited its answer to: the server is held to it, part by part.
+		p.left = int64(q.limit)
+	}
 	tx := q.c.tx
 	if tx != nil {
 		if tx.cn == nil {
 			return nil, nil, nil, syngo.ErrTxDone
 		}
 		if tx.cursors >= int(tx.cn.welcome.MaxCursors) {
-			return nil, nil, nil, fmt.Errorf("%w: the server allows %d", errTooManyAnswers, tx.cn.welcome.MaxCursors)
+			return nil, nil, nil, fmt.Errorf("%w: the server allows %d", ErrTooManyAnswers, tx.cn.welcome.MaxCursors)
 		}
 		p.cn = tx.cn
 	} else {
@@ -232,6 +242,7 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 	send := func() error {
 		req := p.cn.begin(q.c.db.name)
 		req.Op, req.Query = wire.OpQuery, *m
+		p.cn.most = p.left
 		return p.cn.exchange(ctx)
 	}
 	err = send()
@@ -263,6 +274,9 @@ func (p *pulled) batch() (docs []*syngo.Document, names []string) {
 	if len(b.IDs) > 0 {
 		names = append([]string(nil), b.IDs...)
 	}
+	if p.left >= 0 {
+		p.left -= int64(len(b.Documents) + len(b.IDs))
+	}
 	was := p.cursor
 	p.cursor = b.Cursor
 	if tx := p.q.c.tx; tx != nil {
@@ -291,6 +305,7 @@ func (p *pulled) next(ctx context.Context) (docs []*syngo.Document, names []stri
 	if p.cn.pulls = pullsDocuments; p.ids {
 		p.cn.pulls = pullsIDs
 	}
+	p.cn.most = p.left
 	if err := p.cn.exchange(ctx); err != nil {
 		if !p.cn.broken && p.cursor != 0 {
 			// The request for the next part failed and the connection is whole: the request
@@ -330,7 +345,9 @@ func (p *pulled) close() {
 		err := p.cn.exchange(told)
 		cancel()
 		var off putOffError
-		if err != nil && errors.As(err, &off) && !p.cn.broken && time.Since(began) < patient {
+		// Inside a transaction, which a closed connection would end. Outside one nothing is
+		// lost with the connection, and nobody is asked twice.
+		if err != nil && tx != nil && errors.As(err, &off) && !p.cn.broken && time.Since(began) < patient {
 			req = p.cn.begin(p.q.c.db.name)
 			req.Op, req.Cursor = wire.OpCloseCursor, p.cursor
 			continue

@@ -151,6 +151,7 @@ that is `syngodrv.ErrConnection`.
 | Option | What it does |
 | --- | --- |
 | `syngodrv.Program("billing")` | names the program to the server, for its log |
+| `syngodrv.MaxMessage(bytes)` | the longest message the client takes or sends, where the server allows as much: a gibibyte unless it says otherwise. The server says its own bound when a connection is made, and the client holds itself to the smaller of the two. Never less than a megabyte: what the client sends in parts is cut for that |
 | `syngodrv.Through(dial)` | has the connections made by a function, in the place of dialing the address: for a tunnel or a proxy. The address still says what is spoken over what the function returns: TLS, or not |
 
 ## Contexts
@@ -171,6 +172,13 @@ a minute at the most, so that a transaction is not lost to a rate limit. A conne
 and welcomed within half a minute, or within the context's time where that is shorter, and
 a context that is cancelled ends the wait at once.
 
+**The connections a client opens after its first do not wait behind anybody's wrong
+guesses.** A server delays the logins of an address that logins failed from, one after the
+other. The answer to a login with a password carries a ticket, which the client keeps in
+memory with its password and shows by itself whenever it opens another connection: the
+server then knows a program that is logged in from whoever guesses passwords from the same
+machine. There is nothing to set.
+
 **What the server answers is held to what was asked.** An answer of another kind than the
 request is answered with, a document with no identifier or no text, identifiers that are not
 one for each document that was sent, a welcome that names limits no server names: each is an
@@ -179,8 +187,8 @@ request is not sent a second time. A request that the server stopped for a reaso
 (it is closing) is an error of the server, and not the program's deadline; a commit that was
 stopped so is rolled back, and its transaction is over.
 
-**An address is never repeated by an error when it holds an `@`**: what stands before one
-may be a password, however the address reads.
+**An error never repeats what may be a password in an address**: an address that holds an
+`@` is not repeated at all, and of one with a question mark only what stands before it.
 
 ```go
 ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

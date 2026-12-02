@@ -35,8 +35,11 @@ const settle = 3 * time.Second
 const patient = 30 * time.Second
 
 // What a welcome may say and be believed. A server of this version says a megabyte for a
-// frame and 256 MiB and a little for a message at the most; a peer that says a frame of a
-// byte, or a message of a terabyte, is not one this driver gives its memory or its writes to.
+// frame and 256 MiB and a little for a message at the most. A peer that says a frame of a
+// byte or a message of nothing is no server, and is refused. One that says a message longer
+// than the client takes (mostMessage, or what MaxMessage says) is served, and the client
+// holds itself to its own bound: it takes no answer longer than that, and sends no request
+// longer than that, whatever the welcome allows.
 const (
 	leastFrame  = 1 << 10
 	mostMessage = 1 << 30
@@ -72,8 +75,16 @@ type conn struct {
 	// answer is asked the same way whatever the answer is, and the answer to it is held to
 	// what was being pulled.
 	pulls byte
+	// most is how many documents or identifiers the answer to the request in req may hold,
+	// by the limit the program gave its query, or -1.
+	most int64
+	// unsent is the number of the last request whose write failed, under wmu.
+	unsent uint64
 	// answered is the number of the last request whose answer was read, under wmu.
 	answered uint64
+	// own says the longest message of the connection is the client's own bound, and not what
+	// the welcome said, which allowed more.
+	own bool
 	// broken says the connection is of no further use.
 	broken bool
 	// fresh says the connection was made for the request it is serving, not taken from the pool:
@@ -184,6 +195,9 @@ func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 	cn.epoch = epoch
 	hello := wire.Hello{ProtocolMin: protocol, ProtocolMax: protocol, Driver: "syngodrv " + Version, Program: c.cfg.program,
 		HasPassword: has, User: user, Password: password}
+	if has {
+		hello.Ticket = c.shown(epoch)
+	}
 	cn.out = hello.Append(wire.Begin(cn.out))
 	if err := wire.Send(nc, wire.LoginFrame, wire.KindHello, 0, cn.out); err != nil {
 		_ = nc.Close()
@@ -203,10 +217,20 @@ func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 			_ = nc.Close()
 			return nil, fmt.Errorf("%w: the welcome of the server is not one", ErrProtocol)
 		}
-		if w := &cn.welcome; w.MaxFrame < leastFrame || w.MaxFrame > wire.MaxFrame || w.MaxMessage < leastFrame || w.MaxMessage > mostMessage {
+		if w := &cn.welcome; w.MaxFrame < leastFrame || w.MaxFrame > wire.MaxFrame || w.MaxMessage < leastFrame {
 			_ = nc.Close()
 			return nil, fmt.Errorf("%w: the welcome of the server says a frame of %d bytes and a message of %d, which is not what a server says", ErrProtocol, w.MaxFrame, w.MaxMessage)
 		}
+		most := uint64(mostMessage)
+		if c.cfg.message > 0 {
+			most = uint64(c.cfg.message)
+		}
+		// Never under a frame: the parts of an upload and of a batch are the driver's own, and
+		// are cut for a message of a megabyte and more.
+		if most = max(most, wire.MaxFrame); cn.welcome.MaxMessage > most {
+			cn.welcome.MaxMessage, cn.own = most, true
+		}
+		c.ticketed(cn.welcome.Ticket, epoch)
 	case wire.KindResponse:
 		_ = nc.Close()
 		if !cn.resp.Decode(payload) || cn.resp.Result != wire.ResultError {
@@ -236,7 +260,7 @@ func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 // begin empties the request of the connection for the caller to fill.
 func (cn *conn) begin(database string) *wire.Request {
 	cn.req.Timeout, cn.req.Database, cn.req.Needs, cn.req.Op = 0, database, 0, 0
-	cn.pulls = pullsNothing
+	cn.pulls, cn.most = pullsNothing, -1
 	return &cn.req
 }
 
@@ -300,11 +324,29 @@ func (cn *conn) sound() string {
 		if len(r.Document.ID) == 0 || len(r.Document.JSON) == 0 {
 			return "the server answered with a document that has no identifier or no text"
 		}
+		if req.Op == wire.OpGet && r.Document.ID != req.Get.ID {
+			return "the server answered with another document than the one that was asked for"
+		}
+	case wire.ResultNumber:
+		if r.Number < 0 {
+			return "the server answered with a number below nothing"
+		}
 	case wire.ResultBatch:
 		for i := range r.Batch.Documents {
 			if d := &r.Batch.Documents[i]; len(d.ID) == 0 || len(d.JSON) == 0 {
 				return "the server answered with a document that has no identifier or no text"
 			}
+		}
+		for _, id := range r.Batch.IDs {
+			if id == "" {
+				return "the server answered with an identifier that is empty"
+			}
+		}
+		if req.Op == wire.OpNext && r.Batch.Cursor != 0 && r.Batch.Cursor != req.Cursor {
+			return "the server answered the next part of one answer with another answer"
+		}
+		if n := int64(len(r.Batch.Documents) + len(r.Batch.IDs)); cn.most >= 0 && n > cn.most {
+			return fmt.Sprintf("the server answered with %d documents where the program limited its answer to %d more", n, cn.most)
 		}
 		ids, docs, page := false, false, 0
 		switch {
@@ -329,11 +371,19 @@ func (cn *conn) sound() string {
 		if req.Op == wire.OpNext && cn.pulls != pullsStream {
 			return "the server answered a part of a stream where a part of an answer was pulled"
 		}
+		if req.Op == wire.OpNext && r.Stream.Cursor != 0 && r.Stream.Cursor != req.Cursor {
+			return "the server answered the next part of one stream with another"
+		}
 	case wire.ResultStored:
 		switch req.Op {
 		case wire.OpPutBatch:
 			if len(r.Stored) != len(req.PutBatch.Documents) {
 				return fmt.Sprintf("the server answered %d documents with %d identifiers", len(req.PutBatch.Documents), len(r.Stored))
+			}
+			for _, id := range r.Stored {
+				if id == "" {
+					return "the server answered a document that was stored with no identifier"
+				}
 			}
 		case wire.OpPut:
 			// A put and an insert are answered with the identifier, which the server may
@@ -347,8 +397,10 @@ func (cn *conn) sound() string {
 }
 
 // stopped says a request was stopped by the server for a reason of its own while the
-// program's context lived: nothing of it was done, and whatever it stood in (a transaction, an
-// upload) is on the server as it was before.
+// program's context lived: nothing of it was done. What it stood in (a transaction, an upload)
+// may be on the server still or may have ended with it: whoever sent it settles that with one
+// more request (a rollback, an abandon), which a server that has nothing open takes as
+// nothing.
 func stopped(err error) bool {
 	var said *ServerError
 	return errors.As(err, &said) && said.Code == wire.CodeCancelled
@@ -357,10 +409,10 @@ func stopped(err error) bool {
 // died says a request left and its connection gave no answer at all: a connection that waited
 // in the pool and is dead answers so, and what asked for nothing to be changed is asked again
 // on a new one. An answer that came and is not one (bytes that are no answer, an answer of
-// another kind than what was asked) is not that: the peer is there and lies, and is not asked
-// a second time.
+// another kind than what was asked, an answer longer than the client takes) is not that: the
+// peer is there, and is not asked a second time.
 func died(err error) bool {
-	return errors.Is(err, errUnanswered) && !errors.Is(err, ErrProtocol)
+	return errors.Is(err, errUnanswered) && !errors.Is(err, ErrProtocol) && !errors.Is(err, wire.ErrTooLarge)
 }
 
 // exchange sends the request that is in req and reads its answer into resp. An error of the
@@ -451,7 +503,11 @@ func (cn *conn) once(ctx context.Context) error {
 	}
 	cn.out = cn.req.Append(wire.Begin(cn.out))
 	if uint64(len(cn.out)-wire.HeaderSize) > cn.welcome.MaxMessage {
-		return fmt.Errorf("%w: the request takes %d bytes, and the server takes %d in one", syngo.ErrTooLarge, len(cn.out)-wire.HeaderSize, cn.welcome.MaxMessage)
+		who := "the server takes"
+		if cn.own {
+			who = "the client holds itself to (MaxMessage)"
+		}
+		return fmt.Errorf("%w: the request takes %d bytes, and %s %d in one", syngo.ErrTooLarge, len(cn.out)-wire.HeaderSize, who, cn.welcome.MaxMessage)
 	}
 	if most := cn.welcome.MaxRequest; most != 0 && uint64(len(cn.out)-wire.HeaderSize) > most {
 		// The welcome said that the user of this session sends no request so long: it is
@@ -476,6 +532,9 @@ func (cn *conn) once(ctx context.Context) error {
 	// When the program's context ends before the answer comes, the server is asked to stop.
 	var unwatch func() bool
 	if ctx.Done() != nil {
+		// The request is marked as being sent before its context is watched: an interrupt
+		// that comes at any moment from here finds it so, until the write has ended.
+		cn.sending.Store(number)
 		cn.stopping.Add(1)
 		unwatch = context.AfterFunc(ctx, func() {
 			defer cn.stopping.Done()
@@ -483,9 +542,12 @@ func (cn *conn) once(ctx context.Context) error {
 		})
 	}
 	cn.wmu.Lock()
-	cn.sending.Store(number)
 	err := wire.Send(cn.nc, int(cn.welcome.MaxFrame), wire.KindRequest, number, cn.out)
-	cn.sending.Store(0)
+	if cn.sending.Store(0); err != nil {
+		// Said under the lock of the writers: an interrupt that waits for it then knows that
+		// the request did not leave whole, and that there is nobody to ask to stop.
+		cn.unsent = number
+	}
 	cn.wmu.Unlock()
 	// The memory of a large request is kept while large ones keep coming.
 	if len(cn.out) > keepOut {
@@ -555,17 +617,19 @@ func (cn *conn) once(ctx context.Context) error {
 // interrupt asks the server to stop the request of that number, and gives it a moment to answer.
 func (cn *conn) interrupt(number uint64) {
 	if cn.sending.Load() == number {
-		// The request itself is still being written, to a server that does not take it:
-		// nothing can be written beside it, and the program has left. The write is ended,
-		// and the connection with it: there is nobody to ask to stop.
+		// The request itself is still being written, or is about to be, perhaps to a server
+		// that does not take it: nothing can be written beside it, and the program has left.
+		// The write is ended. Whether it had ended by itself a moment before is seen below.
 		_ = cn.nc.SetWriteDeadline(time.Now())
-		return
 	}
 	cn.wmu.Lock()
 	defer cn.wmu.Unlock()
-	if cn.answered >= number {
+	if cn.answered >= number || cn.unsent == number {
+		// Answered already; or the request did not leave whole, and its connection is over:
+		// there is nobody to ask to stop.
 		return
 	}
+	// The request left whole: the server is asked to stop it, and given a moment to say so.
 	_ = cn.nc.SetWriteDeadline(time.Now().Add(cancelGrace))
 	_ = wire.Cancel(cn.nc, number)
 	_ = cn.nc.SetReadDeadline(time.Now().Add(cancelGrace))

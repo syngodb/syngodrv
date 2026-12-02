@@ -331,8 +331,9 @@ func (d *decoder) is(how, want byte) bool {
 	return false
 }
 
-// groupDepth is how deep the groups of a field nobody knows may lie in one another: as deep
-// as the code generated from the definition passes them over, and no deeper.
+// groupDepth is how deep groups may lie inside the group of a field nobody knows: as deep as
+// the code generated from the definition passes them over (measured against it: ten thousand
+// inside the first, and no deeper).
 const groupDepth = 10000
 
 // skip passes over the value of a field nobody knows: the one next read last.
@@ -381,13 +382,15 @@ func (d *decoder) group() {
 		}
 		tag := d.varint()
 		field, how := int(tag>>3), byte(tag&7)
-		if d.bad || tag>>3 == 0 || tag>>3 > 1<<29-1 {
+		// Inside a group the generated code holds the number of a field to 31 bits, where
+		// outside one it holds it to 29: what it passes over is passed over here.
+		if d.bad || tag>>3 == 0 || tag>>3 > 1<<31-1 {
 			d.bad = true
 			return
 		}
 		switch how {
 		case asGroup:
-			if len(open) >= groupDepth {
+			if len(open) > groupDepth {
 				d.bad = true
 				return
 			}

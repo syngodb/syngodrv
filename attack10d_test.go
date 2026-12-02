@@ -529,10 +529,9 @@ func TestAttack10DAnAnswerThatIsGivenUpWaitsForEverOnASilentServer(t *testing.T)
 func TestAttack10DAWelcomeThatAllowsEverythingIsBelieved(t *testing.T) {
 	const announced, sent = 1 << 39, 32
 	for name, lie := range map[string]func(w *wire.Welcome){
-		"a message of four million terabytes": func(w *wire.Welcome) { w.MaxMessage = 1 << 62 },
-		"a message of nothing":                func(w *wire.Welcome) { w.MaxMessage = 0 },
-		"a frame of one byte":                 func(w *wire.Welcome) { w.MaxFrame = 1 },
-		"a frame larger than a frame is":      func(w *wire.Welcome) { w.MaxFrame = wire.MaxFrame + 1 },
+		"a message of nothing":           func(w *wire.Welcome) { w.MaxMessage = 0 },
+		"a frame of one byte":            func(w *wire.Welcome) { w.MaxFrame = 1 },
+		"a frame larger than a frame is": func(w *wire.Welcome) { w.MaxFrame = wire.MaxFrame + 1 },
 	} {
 		said := honest10D
 		lie(&said)
@@ -548,8 +547,12 @@ func TestAttack10DAWelcomeThatAllowsEverythingIsBelieved(t *testing.T) {
 			t.Errorf("a welcome that says %s: %v", name, err)
 		}
 	}
+	// A welcome that says four million terabytes is served, and not believed: the client
+	// holds itself to its own bound (the owner, December 2, 2026: a later server that allows
+	// more than a gibibyte must not be shut out, and a peer that lies must not be given the
+	// client's memory). An answer announced as half a terabyte is refused when it is announced.
 	welcome := honest10D
-	welcome.MaxMessage = mostMessage
+	welcome.MaxMessage = 1 << 62
 	took := make(chan int, 1)
 	c, fars := liar10D(t, 1, welcome, func(far net.Conn, in *wire.Reader) {
 		kind, number, _, err := in.Next()
