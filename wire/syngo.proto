@@ -12,6 +12,13 @@
 //   - A time is a count of nanoseconds since 1970, UTC. Zero is "no time".
 //   - A field that is added later is ignored by whoever does not know it. A message, or a value of
 //     an enumeration, that the server does not know is answered with the error UNSUPPORTED.
+//   - In a Request and in a Response the numbers below 256 are the kinds (of request, of
+//     answer) and, in a Request, 1 to 9 its own fields; from 256 on a number is the message's
+//     own field, which travels beside whatever kind the message holds.
+//
+// What a cluster adds (SyngoDB Scale) is marked "a cluster" below. A Server sets none of it and
+// passes all of it over, and a driver that does not know it speaks to the one node it was given:
+// none of it takes a new version. Section "A cluster" says what holds for all of it.
 
 syntax = "proto3";
 
@@ -41,6 +48,20 @@ message Hello {
   // The ways of logging in that later versions bring: each is taken out of this line by the
   // version that defines it.
   reserved 6 to 15;
+
+  // A cluster. The entries this driver holds for the cluster's own group, as a position. Not
+  // set while the driver holds none: before its first welcome of the cluster, and after it let
+  // its entries go.
+  bytes position = 16;
+  // A cluster. The versions of the position's form this driver reads, a byte a version. A
+  // driver that knows clusters sends it with every hello, never empty: it is how a node knows
+  // one. In a hello without it the fields 16, 18 and 19 are passed over.
+  bytes position_versions = 17;
+  // A cluster. The cluster this driver holds to and its generation, sixteen bytes each; not
+  // set before it met one. A node of another cluster or generation passes the position over
+  // and welcomes, and the driver sees from the welcome whom it met.
+  bytes cluster = 18;
+  bytes generation = 19;
 }
 
 message Password {
@@ -80,6 +101,60 @@ message Welcome {
   // given another password or the server starts again. Not set for a session that came in
   // with a certificate, and by a server that gives none.
   bytes ticket = 9;
+
+  // A cluster: the fields from here on. A welcome is never longer than 65,536 bytes, which is
+  // all a driver reads before it knows the limits of its session.
+  //
+  // The cluster's identifier and its generation, sixteen bytes each. A driver tells two
+  // clusters, and two generations of one, apart by these bytes and by nothing else.
+  bytes cluster = 10;
+  bytes generation = 11;
+  // This node's name, as the list of nodes has it.
+  string node_name = 12;
+  // The nodes of the cluster, this one among them, and the revision of their list. Where the
+  // nodes would take the welcome past its bound, the revision is sent without them, and the
+  // driver asks Nodes.
+  NodeList nodes = 13;
+  // The entry of the cluster's own group as this node applied it, as a position.
+  bytes position = 14;
+  // Labels that are ended, sixteen bytes each: the driver lets go of its entry for each, and
+  // remembers nothing of the label.
+  repeated bytes ended = 15;
+  // The versions of the position's form this node reads, a byte a version.
+  bytes position_versions = 16;
+  // This node is draining: a driver that can goes elsewhere before its first request.
+  bool draining = 17;
+  // The generation's number, for people: a later generation of a cluster has a larger one. It
+  // is what an error shows; two generations may have one number, and are told apart by their
+  // bytes.
+  uint64 generation_number = 18;
+}
+
+// NodeList is the nodes of a cluster. The revision is the cluster's: the same at every node
+// that applied the same list, never zero, and a larger one is later. A driver keeps the list of
+// the largest revision it was given, and passes over a list of a smaller one.
+message NodeList {
+  repeated Node nodes = 1;
+  uint64 revision = 2;
+}
+
+message Node {
+  string name = 1;
+  // The first address the node states, for programs anywhere: a name or an address, with a
+  // port or without one (then the default), an IPv6 address in brackets, as in the address a
+  // driver is given.
+  string address = 2;
+  // The addresses it states for the programs of a site, under the name of that site. A driver
+  // uses them only where the address it dialled is one of that site's.
+  repeated Site sites = 3;
+  // The node takes no new session, because it is draining or does not serve yet: a driver
+  // opens none there while another node takes them.
+  bool no_sessions = 4;
+}
+
+message Site {
+  string name = 1;
+  repeated string addresses = 2;
 }
 
 enum Role {
@@ -102,15 +177,27 @@ message Request {
   // The lowest version of the protocol that serves this request rightly; not set for what
   // version 1 serves. A server that speaks a lower version on the session answers
   // UNSUPPORTED, with nothing done. It is for what is added later and must not be passed
-  // over: a field that changes what a request means. The fields 4 to 9 are kept for the
-  // request's own, and 10 to 255 are its kinds.
+  // over: a field that changes what a request means. The fields 4 to 9 are the request's
+  // own that cost one byte, for what travels with most requests; 10 to 255 are its kinds, and
+  // its own fields go on at 256.
   uint32 needs = 3;
-  // The fields a later version gives the request itself: each is taken out of this line by
-  // the version that defines it.
-  reserved 4 to 9;
+  // A cluster. The client's position: every entry the driver holds, with every request,
+  // whatever its kind. It counts against the limits of a request as the rest of it does.
+  bytes position = 4;
+  // A cluster. What will do for the answer to a read, as bits: 1, a stale answer; 2, a partial
+  // answer. A permission and never a demand: a bit nobody knows is one not used, and on what
+  // is no read, or inside a transaction, the field is passed over. The second alone never
+  // brings a partial answer: the release that brings partial answers brings the field by
+  // which a driver says it reads what is missing.
+  uint32 will_do = 5;
+  // The request's own fields that are added later: each is taken out of this line when it is
+  // defined.
+  reserved 6 to 9;
 
   oneof op {
     Ping ping = 10;
+    // A cluster. The nodes and the revision of their list; a Server answers UNSUPPORTED.
+    Nodes nodes = 11;
 
     Get get = 20;
     Exists exists = 21;
@@ -167,6 +254,12 @@ message Request {
 }
 
 message Ping {}
+
+// Nodes asks for the list of nodes. Like Ping it is the session's own: any session may ask it,
+// also inside a transaction, of which it is no part. A driver asks it when an answer tells it
+// of a later list, and, while it sends nothing else, on one session at half the idle time its
+// welcome states, so that a program that is silent still learns of a change.
+message Nodes {}
 
 message Get {
   string collection = 1;
@@ -604,7 +697,25 @@ message Response {
     Report report = 15;            // End, of an import
     KeptList kept = 16;            // Kept
     DatabaseList databases = 17;   // Databases, with details
+    NodeList nodes = 18;           // Nodes
   }
+
+  // A cluster: the answer's own fields, which come beside any answer, an error and the answer
+  // that refuses a hello among them.
+  //
+  // Entries for the driver to merge into its position, as a position: for example what this
+  // request put into the order, or the entry of a label that took the place of one that is
+  // ended.
+  bytes position = 256;
+  // The revision of the list of nodes, when it is not the one this session was last told (by
+  // its welcome, by an earlier answer, or by the answer to Nodes): a driver that holds an
+  // earlier list asks Nodes.
+  uint64 nodes_revision = 257;
+  // This node is draining: what stands on the session is ended there, and what stands on
+  // nothing goes to another node, where the driver has one.
+  bool draining = 258;
+  // Labels that are ended, as in the welcome.
+  repeated bytes ended = 259;
 }
 
 message Done {}
@@ -790,7 +901,26 @@ message Error {
     BadQuery query = 5;
     Conflict conflict = 6;
     Wait wait = 7;
+    LostPosition lost = 9;
   }
+  // A cluster. What may be done again, by the driver itself, after this error.
+  Again again = 8;
+}
+
+// Again is a permission, set only on the error that answers a request, only where the moment
+// or the node refused, and never where the request itself was refused. A request that stands
+// on its session (inside a transaction, on a cursor, in an upload) is sent again on that
+// session only, never elsewhere. A value a driver does not know is none: it reports the error.
+// A driver bounds how often it does again by itself, and then reports the error. With BUSY the
+// wait and the same session hold, and this field adds nothing.
+enum Again {
+  AGAIN_NONE = 0;
+  // This request did nothing, and may be sent again, here or at another node.
+  AGAIN_REQUEST = 1;
+  // The transaction is over and nothing of it was written: its function may be run again from
+  // a new Begin, here or at another node. The request itself is never sent again. It comes
+  // with TX_EXPIRED where a pen was lost or handed on.
+  AGAIN_FUNCTION = 2;
 }
 
 enum Code {
@@ -831,6 +961,15 @@ enum Code {
   NO_SPACE = 43;          // there is not room enough for what was asked
   BACKUP = 44;            // what was sent is not a backup, or could not be read as one
   PASSPHRASE = 45;        // the passphrase of the backup is wrong or missing
+
+  // What only a cluster says.
+  NOT_FRESH = 46;         // this node cannot answer as freshly as was asked; another may
+  NO_MAJORITY = 47;       // this node reaches no majority of the members that count
+  NOT_COMPLETE = 48;      // the whole answer cannot be given, and a partial one was not asked for
+  CLOCKS_DISAGREE = 49;   // a write sets an expiry by a length while the clocks of a pair disagree
+  POSITION_UNKNOWN = 50;  // the client's position is one this node's record does not hold
+  POSITION_LOST = 51;     // an entry of the client's position was lost (see Lost); the request
+                          // was not carried out
 }
 
 message Duplicate {
@@ -858,3 +997,60 @@ message Conflict {
 message Wait {
   uint32 milliseconds = 1;
 }
+
+// LostPosition is the detail of POSITION_LOST: the entry that was lost, as a position that
+// holds it alone, and the database it was of (empty for the cluster's own group). The driver
+// lets go of its entry of that label, whatever it holds by then. Where the error answered a
+// request it shows the program the error; where it refused a hello it logs in again without
+// the entry, and the welcome gives it another.
+message LostPosition {
+  bytes position = 1;
+  string database = 2;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A cluster
+// ---------------------------------------------------------------------------------------------
+//
+// A position is what a driver keeps of how far it was told the groups of a cluster reached. It
+// travels as bytes, in one form wherever it travels (Hello.position, Welcome.position,
+// Request.position, Response.position, LostPosition.position), whole, also where it holds one
+// entry:
+//
+//   - one byte, the version of the form (1);
+//   - eight bytes, the time "entries were dropped up to", zero while none was; a node writes
+//     zero, and a reader of a hello passes it over;
+//   - one byte, how many of the entries that follow are the cluster's own group's, which come
+//     first;
+//   - the entries, forty bytes each: a label (sixteen bytes, which a driver compares whole and
+//     never reads), a term, an index and a time (eight bytes each).
+//
+// Every number is big endian and has no sign. A time is nanoseconds since 1970 as everywhere,
+// but here "no time" is all bits set, and is the latest. Of two entries of one label the
+// further is the one with the later term, then the larger index. A position holds 255 entries
+// at the most.
+//
+// What a driver does with its position. For each label it keeps one entry, the further. An
+// entry a node gave as the cluster's own group's stays one, and those are what a hello
+// carries. It merges what each welcome and each answer gives, and sends the whole with every
+// request. Past the number of entries it keeps, it drops the entry with the earliest time,
+// never one of the cluster's own group, and raises "dropped up to" to that time. It lets an
+// entry go when a node says so (a label that is ended, a position that was lost) and remembers
+// nothing of the label. It takes nothing of a welcome of another cluster or generation than
+// the one it holds to: it ends that session and shows the program the error. It needs no
+// clock.
+//
+// The version byte is judged first. A node answers in the highest version of the form both
+// read (Hello.position_versions, Welcome.position_versions). A position in a version its
+// reader does not read: a node answers NOT_FRESH with AGAIN_REQUEST, and a driver ends that
+// session and goes elsewhere. Bytes that are no position (a length that is not ten plus a
+// multiple of forty, a count above the entries, more than 255 entries): a node answers
+// PROTOCOL, and a driver ends that session and goes elsewhere.
+//
+// After NOT_FRESH or NO_MAJORITY a driver goes to another node. It sends again there a request
+// that only reads, whatever the error says of doing again, and anything else only as Again
+// allows.
+//
+// While a pen is handed on a Begin is refused with BUSY and its Wait, as a Server refuses what
+// it has no room for: the driver waits and sends it again on the same session. A node says
+// BUSY only where waiting at that node ends within a time it states.

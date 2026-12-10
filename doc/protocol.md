@@ -457,6 +457,7 @@ document for `DUPLICATE`, where in the text for `INVALID_QUERY`).
 | `BUSY` | nothing: the driver waits as long as the answer says, and sends again |
 | `CANCELLED` | the error of the program's context |
 | `UNSUPPORTED`, `PROTOCOL`, `INTERNAL` | errors of the driver, with the server's message |
+| `NOT_FRESH` to `POSITION_LOST` | said by a cluster alone: see "A cluster". Until this driver speaks to clusters it reports each as an error of the server, with its words and its number |
 
 ## Stopping a request
 
@@ -495,20 +496,114 @@ without being asked; a change of what is there. A request that uses such a thing
 `needs`, so that a server of before refuses it even from a client that did not look at the
 version it was welcomed with.
 
-**Numbers kept for later**, which nothing of version 1 uses:
+**The numbers, and what is kept for later**:
 
 | Where | Kept |
 | --- | --- |
-| `Hello` | fields 5 to 15 are the ways of logging in (5 is the password, whose own fields are the user, the password and the ticket); 16 and up are free |
-| `Request` | fields 1 to 9 are the request's own (1 the time, 2 the database, 3 `needs`); 10 to 255 are the kinds of request |
+| `Hello` | fields 5 to 15 are the ways of logging in (5 is the password, whose own fields are the user, the password and the ticket); 16 to 19 are a cluster's (see "A cluster"); 20 and up are free |
+| `Welcome` | fields 10 to 18 are a cluster's; 19 and up are free |
+| `Request` | fields 1 to 9 are the request's own that cost one byte (1 the time, 2 the database, 3 `needs`, 4 and 5 a cluster's; 6 to 9 are free); 10 to 255 are the kinds of request; its own fields go on at 256 |
+| `Response` | 1 to 255 are the kinds of answer (18 is the last given); from 256 on a number is the answer's own field, beside whatever kind it holds (256 to 259 are a cluster's) |
+| `Error` | 3 to 7 and 9 are the details, 8 says what may be done again |
 | The kinds of frame | 6 to 127 |
 | The byte of the kind | the high bit says the message goes on; no other flag is defined |
-| The codes | 1 to 29 are the public package's, 30 and up the server's; a number is never given a second meaning |
+| The codes | 1 to 29 are the public package's, 30 and up the server's (46 to 51 are said by a cluster alone); a number is never given a second meaning |
+
+## A cluster
+
+SyngoDB Scale speaks this protocol, version 1, with additions of the kinds the section above
+allows without a new version. A Server sets none of them and passes all of them over; a driver
+that does not know them speaks to the one node it was given, as to a Server. `syngo.proto`
+marks each "a cluster".
+
+| Where | Number | What |
+| --- | --- | --- |
+| `Hello` | 16 | the driver's entries for the cluster's own group, as a position; not set while the driver holds none |
+| | 17 | the versions of the position's form the driver reads, a byte a version, never empty. Every driver that knows clusters sends it: it is how a node knows one |
+| | 18, 19 | the cluster the driver holds to and its generation, 16 bytes each |
+| `Welcome` | 10, 11 | the cluster's identifier and its generation, 16 bytes each: what tells two clusters, and two generations of one, apart |
+| | 12 | this node's name |
+| | 13 | the nodes, this one among them (for each its name, its first stated address, its site addresses under their site's name, "takes no new session"), and the revision of their list |
+| | 14 | the entry of the cluster's own group as this node applied it, as a position |
+| | 15 | labels that are ended, 16 bytes each |
+| | 16 | the versions of the position's form this node reads |
+| | 17 | "this node is draining" |
+| | 18 | the generation's number, for people: what an error shows |
+| `Request` | 4 | the client's position, with every request |
+| | 5 | what will do for the answer to a read, as bits: 1 a stale answer (an answer that may be old; not the code `STALE`), 2 a partial answer |
+| A kind of request | 11 | `Nodes`, answered by the kind of answer 18: the nodes and the revision of their list. A Server answers `UNSUPPORTED` |
+| `Response` | 256 | entries for the driver to merge into its position |
+| | 257 | the revision of the list of nodes, when it is not the one this session was last told |
+| | 258 | "this node is draining" |
+| | 259 | labels that are ended |
+| `Error` | 8 | what may be done again: 1 this request, 2 the transaction's function from a new `Begin` |
+| | 9 | the detail of `POSITION_LOST`: the entry that was lost, and its database |
+
+| Code | A node says it when | A driver |
+| --- | --- | --- |
+| `NOT_FRESH` (46) | it cannot answer as freshly as was asked, or has not reached the client's position | goes to another node |
+| `NO_MAJORITY` (47) | it reaches no majority of the members that count | goes to another node |
+| `NOT_COMPLETE` (48) | the whole answer cannot be given, and a partial one was not asked for | reports it |
+| `CLOCKS_DISAGREE` (49) | a write sets an expiry by a length while the clocks of a pair disagree | reports it |
+| `POSITION_UNKNOWN` (50) | the client's position is one this node's record does not hold | reports it, and keeps its entries |
+| `POSITION_LOST` (51) | an entry of the client's position was lost; nothing was done | lets its entry of that label go; shows the program the error, or, at a hello, logs in again without the entry |
+
+What holds for all of it:
+
+- **Below 256 a kind, from 256 the message's own**, in a `Request` and in a `Response`. The
+  answer's own fields come beside any answer, an error and the refusal of a hello among them.
+- **A position travels as bytes, in one form wherever it travels**, whole, also where it holds
+  one entry: one byte of version (1); eight bytes, the time "entries were dropped up to" (zero
+  while none was); one byte counting the entries of the cluster's own group, which come first;
+  then the entries, forty bytes each: a label (16 bytes, compared whole and never read by a
+  driver), a term, an index and a time (8 bytes each). Every number is big endian and has no
+  sign. In a position "no time" is all bits set, and is the latest. Of two entries of one
+  label the further has the later term, then the larger index. A position holds 255 entries at
+  the most, and counts against the limits of a request.
+- **What a driver does with its position.** For each label it keeps one entry, the further.
+  An entry a node gave as the cluster's own group's stays one, and those are what a hello
+  carries. It merges what each welcome and each answer gives, and sends the whole with every
+  request. Past the number of entries it keeps, it drops the entry with the earliest time,
+  never one of the cluster's own group, and raises "dropped up to" to that time. It lets an
+  entry go when a node says so, and remembers nothing of the label. It needs no clock.
+- **A driver holds to the cluster and the generation it first met.** Of a welcome of another
+  it takes nothing: it ends that session and shows the program the error, naming both.
+- **The version byte of a position is judged first, and a node answers in the highest version
+  of the form both read.** A position in a version its reader does not read: a node answers
+  `NOT_FRESH` and says the request may be sent again; a driver ends that session and goes
+  elsewhere. Bytes that are no position: a node answers `PROTOCOL`, a driver ends that session
+  and goes elsewhere.
+- **A welcome never passes 65,536 bytes**, which is all a driver reads before it knows the
+  limits of its session. Where the nodes would not fit, the revision of their list is sent
+  without them, and the driver asks `Nodes`.
+- **The revision of the list of nodes is the cluster's**: the same at every node that applied
+  the same list, never zero, and a larger one is later. A driver keeps the list of the largest
+  revision it was given.
+- **A driver keeps the list by itself.** It asks `Nodes` when an answer tells it of a later
+  list, and, while it sends nothing else, on one session at half the idle time its welcome
+  states. `Nodes`, like `Ping`, is the session's own, also inside a transaction.
+- **What may be done again (`Error`, field 8) is a permission**, set only on the error that
+  answers a request, only where the moment or the node refused, never where the request
+  itself was refused. A request that stands on its session (inside a transaction, on a cursor,
+  in an upload) is sent again on that session only, never elsewhere. The function of a
+  transaction is run again from a new `Begin`; this comes with `TX_EXPIRED` where a pen was
+  lost or handed on. A value a driver does not know is none: it reports the error. A driver
+  bounds how often it does again by itself.
+- **After `NOT_FRESH` or `NO_MAJORITY` a driver sends again, at another node**, a request that
+  only reads, whatever the error says of doing again, and anything else only as field 8
+  allows.
+- **A `Begin` refused while a pen is handed on is answered `BUSY` with its wait**, as a Server
+  refuses what it has no room for: the driver waits and sends it again on the same session. A
+  node says `BUSY` only where waiting at that node ends within a time it states.
+- **"A partial answer will do" alone never brings a partial answer.** The release that brings
+  partial answers brings the field by which a driver says it reads what is missing.
+- **None of it carries `needs`.**
 
 ## How the messages are written
 
-As Protocol Buffers writes them, fields in the order of their numbers. This driver writes and
-reads them with code written by hand (package `wire`), which a test holds to the code generated
+As Protocol Buffers writes them. This driver writes the fields in the order of their numbers;
+a reader takes them in any order (the code Go generates writes the members of a "oneof" last).
+This driver writes and reads them with code written by hand (package `wire`), which a test holds to the code generated
 from `syngo.proto`: over messages made at random, what either writes the other reads as the same
 message. A driver in another language can use whatever its Protocol Buffers library generates.
 

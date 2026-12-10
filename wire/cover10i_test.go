@@ -312,7 +312,7 @@ func TestCover10IFieldsNobodyKnowsArePassedOverInHelloAndWelcome(t *testing.T) {
 	}
 	welcome := Welcome{Protocol: 1, ServerVersion: "7.0.0", Role: 2, MaxFrame: MaxFrame, MaxMessage: 16 << 20, IdleSeconds: 300, MaxCursors: 16, MaxRequest: 9 << 20}
 	var read Welcome
-	if !read.Decode(cover10ISalted(welcome.Append(nil), nil)) || read != welcome {
+	if !read.Decode(cover10ISalted(welcome.Append(nil), nil)) || !reflect.DeepEqual(read, welcome) {
 		t.Errorf("a welcome with fields nobody knows is read as %+v", read)
 	}
 }

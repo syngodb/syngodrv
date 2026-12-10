@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"slices"
 	"unsafe"
@@ -20,6 +21,7 @@ type Op uint8
 
 const (
 	OpPing        Op = 10
+	OpNodes       Op = 11
 	OpGet         Op = 20
 	OpExists      Op = 21
 	OpCount       Op = 22
@@ -73,7 +75,7 @@ const (
 // for each of them (a server its answer, a table of who may ask what its row) goes through
 // this list, and a test of this package holds the list to the constants above.
 func Ops() []Op {
-	return []Op{OpPing, OpGet, OpExists, OpCount, OpPut, OpPutBatch, OpPatch, OpModify, OpDelete, OpQuery, OpNext, OpCloseCursor,
+	return []Op{OpPing, OpNodes, OpGet, OpExists, OpCount, OpPut, OpPutBatch, OpPatch, OpModify, OpDelete, OpQuery, OpNext, OpCloseCursor,
 		OpBegin, OpCommit, OpRollback, OpEnsureIndex, OpRebuildIndex, OpDropIndex, OpIndexes, OpCollections, OpDropCollection, OpStats,
 		OpEnsureDatabase, OpDropDatabase, OpDatabases, OpPutUser, OpRemoveUser, OpUsers, OpSetPassword,
 		OpPutIdentity, OpRemoveIdentity, OpIdentities,
@@ -104,7 +106,13 @@ type Request struct {
 	// Database is the database the request is for; empty for what belongs to the server as a
 	// whole.
 	Database string
-	Op       Op
+	// Position is the client's position, for a cluster: every entry the driver holds, in the
+	// position's form (see syngo.proto, "A cluster"). It lies in the message it was decoded
+	// from.
+	Position []byte
+	// WillDo says what will do for the answer to a read, as bits: WillDoStale, WillDoPartial.
+	WillDo uint32
+	Op     Op
 
 	Get      Get
 	Exists   Exists
@@ -234,6 +242,8 @@ func (m *Request) Answers(with Result) bool {
 		return with == ResultDone || with == ResultReport
 	case OpKept:
 		return with == ResultKept
+	case OpNodes:
+		return with == ResultNodes
 	}
 	// Everything else is done, or is an error: a kind this package does not know among them,
 	// which nobody asks.
@@ -408,6 +418,8 @@ func (m *Request) Append(b []byte) []byte {
 	b = putUint(b, 1, uint64(m.Timeout))
 	b = putString(b, 2, m.Database)
 	b = putUint(b, 3, uint64(m.Needs))
+	b = putBytes(b, 4, m.Position)
+	b = putUint(b, 5, uint64(m.WillDo))
 	if m.Op == 0 {
 		return b
 	}
@@ -526,6 +538,7 @@ func NeedsOf(b []byte) uint32 {
 // does not know has Op zero.
 func (m *Request) Decode(b []byte) bool {
 	m.Timeout, m.Database, m.Needs, m.Op, m.secret = 0, "", 0, 0, false
+	m.Position, m.WillDo = nil, 0
 	bud := budget{room: m.Room}
 	if bud.room <= 0 {
 		bud.room = DefaultRoom
@@ -554,6 +567,18 @@ func (m *Request) Decode(b []byte) bool {
 				continue
 			}
 			m.Needs = d.u32(how)
+		case field == 4:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Position = d.bytes(how)
+		case field == 5:
+			if !d.is(how, asVarint) {
+				continue
+			}
+			// Bits, not a number: of one that does not fit, the low bits are read, as the
+			// generated code reads them, and never "every bit".
+			m.WillDo = uint32(d.uint(how))
 		case field >= 10 && field < 256 && how == asBytes:
 			body, _ := d.inner(how)
 			m.Op = Op(field)
@@ -561,7 +586,7 @@ func (m *Request) Decode(b []byte) bool {
 			// the first one held is in the request still, and the request says so.
 			m.secret = m.secret || m.Op == OpPutUser || m.Op == OpSetPassword || m.Op == OpRestore
 			switch m.Op {
-			case OpPing, OpCommit, OpRollback, OpCollections, OpStats, OpUsers, OpIdentities,
+			case OpPing, OpNodes, OpCommit, OpRollback, OpCollections, OpStats, OpUsers, OpIdentities,
 				OpBackup, OpExport, OpCompact, OpKept:
 				body.rest()
 			case OpDatabases:
@@ -1622,6 +1647,7 @@ const (
 	ResultReport     Result = 15
 	ResultKept       Result = 16
 	ResultDatabases  Result = 17
+	ResultNodes      Result = 18
 )
 
 // Response is the answer to one request. Result says which, and the field of that name holds it.
@@ -1662,6 +1688,161 @@ type Response struct {
 	Kept []KeptEntry
 	// Databases holds the databases of ResultDatabases.
 	Databases []DatabaseEntry
+	// Nodes holds the nodes of ResultNodes.
+	Nodes NodeList
+
+	// What a node of a cluster says beside any answer, an error among them.
+	//
+	// Position holds entries for the driver to merge into its position, in the position's
+	// form. It lies in the message it was decoded from.
+	Position []byte
+	// NodesRevision is the revision of the list of nodes, when it is not the one the session
+	// was last told; zero otherwise.
+	NodesRevision uint64
+	// Draining says the node is draining.
+	Draining bool
+	// Ended holds the labels that are ended, sixteen bytes each, each its own memory.
+	Ended [][]byte
+}
+
+// NodeList is the nodes of a cluster and the revision of their list, which is the cluster's:
+// never zero, and a larger one is later.
+type NodeList struct {
+	Nodes    []Node
+	Revision uint64
+}
+
+// Node is one node of a cluster, as a driver is told of it.
+type Node struct {
+	Name string
+	// Address is the first address the node states, for programs anywhere: a name or an
+	// address, with a port or without one.
+	Address string
+	// Sites holds the addresses it states for the programs of a site, under that site's name.
+	Sites []Site
+	// NoSessions says the node takes no new session: it is draining, or does not serve yet.
+	NoSessions bool
+}
+
+// Site is the addresses a node states for the programs of one site.
+type Site struct {
+	Name      string
+	Addresses []string
+}
+
+// put writes the list as the field, written always.
+func (m *NodeList) put(b []byte, field int) []byte {
+	var at int
+	b, at = open(b, field)
+	for i := range m.Nodes {
+		n := &m.Nodes[i]
+		var one int
+		b, one = open(b, 1)
+		b = putString(b, 1, n.Name)
+		b = putString(b, 2, n.Address)
+		for j := range n.Sites {
+			var site int
+			b, site = open(b, 3)
+			b = putString(b, 1, n.Sites[j].Name)
+			for _, address := range n.Sites[j].Addresses {
+				b = setString(b, 2, address)
+			}
+			b = shut(b, site)
+		}
+		b = putBool(b, 4, n.NoSessions)
+		b = shut(b, one)
+	}
+	b = putUint(b, 2, m.Revision)
+	return shut(b, at)
+}
+
+func (m *NodeList) decode(d *decoder) {
+	*m = NodeList{}
+	for {
+		field, how, ok := d.next()
+		if !ok {
+			return
+		}
+		switch field {
+		case 1:
+			one, ok := d.inner(how)
+			if !ok {
+				continue
+			}
+			if !d.take(unsafe.Sizeof(Node{})) {
+				continue
+			}
+			var n Node
+			for {
+				f, h, ok := one.next()
+				if !ok {
+					break
+				}
+				switch f {
+				case 1:
+					if !one.is(h, asBytes) {
+						continue
+					}
+					n.Name = one.text(h)
+				case 2:
+					if !one.is(h, asBytes) {
+						continue
+					}
+					n.Address = one.text(h)
+				case 3:
+					site, ok := one.inner(h)
+					if !ok {
+						continue
+					}
+					if !one.take(unsafe.Sizeof(Site{})) {
+						continue
+					}
+					var s Site
+					for {
+						f, h, ok := site.next()
+						if !ok {
+							break
+						}
+						switch f {
+						case 1:
+							if !site.is(h, asBytes) {
+								continue
+							}
+							s.Name = site.text(h)
+						case 2:
+							if !site.is(h, asBytes) {
+								continue
+							}
+							if !site.take(unsafe.Sizeof("")) {
+								continue
+							}
+							s.Addresses = append(s.Addresses, site.text(h))
+						default:
+							site.skip(h)
+						}
+					}
+					n.Sites = append(n.Sites, s)
+					one.bad = one.bad || site.bad
+				case 4:
+					if !one.is(h, asVarint) {
+						continue
+					}
+					n.NoSessions = one.bool(h)
+				default:
+					one.skip(h)
+				}
+			}
+			m.Nodes = append(m.Nodes, n)
+			d.bad = d.bad || one.bad
+		case 2:
+			if !d.is(how, asVarint) {
+				continue
+			}
+			m.Revision = d.uint(how)
+		default:
+			d.skip(how)
+		}
+	}
 }
 
 // Stream is a part of a stream of bytes. When Cursor is not zero the stream goes on, and Next
@@ -1753,6 +1934,18 @@ type Error struct {
 	Attempts uint32
 	// WaitMS is of a wait.
 	WaitMS uint32
+	// Lost is of a lost position.
+	Lost LostPosition
+	// Again says what may be done again after the error, for a cluster: AgainRequest or
+	// AgainFunction, and zero for nothing.
+	Again uint32
+}
+
+// LostPosition is the detail of CodePositionLost: the entry that was lost, as a position that
+// holds it alone, and the database it was of, which is empty for the cluster's own group.
+type LostPosition struct {
+	Position []byte
+	Database string
 }
 
 // Duplicate is the detail of CodeDuplicate: the index that refused and the document that holds
@@ -1875,6 +2068,13 @@ func (m *Error) append(b []byte) []byte {
 		b = putUint(b, 1, uint64(m.WaitMS))
 		b = shut(b, at)
 	}
+	b = putUint(b, 8, uint64(m.Again))
+	if m.Detail == DetailLost {
+		b, at = open(b, 9)
+		b = putBytes(b, 1, m.Lost.Position)
+		b = putString(b, 2, m.Lost.Database)
+		b = shut(b, at)
+	}
 	return b
 }
 
@@ -1896,7 +2096,12 @@ func (m *Error) decode(d *decoder) {
 				continue
 			}
 			m.Message = d.text(how)
-		case 3, 4, 5, 6, 7:
+		case 8:
+			if !d.is(how, asVarint) {
+				continue
+			}
+			m.Again = d.u32(how)
+		case 3, 4, 5, 6, 7, 9:
 			body, ok := d.inner(how)
 			if !ok {
 				continue
@@ -1904,6 +2109,7 @@ func (m *Error) decode(d *decoder) {
 			// One detail at a time: the last one read is the one that stays.
 			m.Detail = uint8(field)
 			m.Duplicate, m.BadDocument, m.BadQuery, m.Attempts, m.WaitMS = Duplicate{}, BadDocument{}, BadQuery{}, 0, 0
+			m.Lost = LostPosition{}
 			for {
 				f, h, ok := body.next()
 				if !ok {
@@ -1980,6 +2186,16 @@ func (m *Error) decode(d *decoder) {
 					if f == 1 && h == asVarint {
 						m.WaitMS = body.u32(h)
 					} else {
+						body.skip(h)
+					}
+				case DetailLost:
+					switch {
+					case f == 1 && h == asBytes:
+						// Its own memory: an error outlives the message it came in.
+						m.Lost.Position = bytes.Clone(body.bytes(h))
+					case f == 2 && h == asBytes:
+						m.Lost.Database = body.text(h)
+					default:
 						body.skip(h)
 					}
 				}
@@ -2229,6 +2445,20 @@ type Hello struct {
 	// server speaks, so a server tells such a hello from a wrong password, and answers
 	// UNSUPPORTED.
 	OtherLogin bool
+
+	// What a driver that knows clusters says beside. (Bytes, each kept in a string of its
+	// own.)
+	//
+	// Position holds the entries the driver has for the cluster's own group, in the position's
+	// form; none on the first hello of a process.
+	Position string
+	// Versions holds the versions of the position's form the driver reads, a byte a version.
+	// A driver that knows clusters always sends it: it is how a node knows one.
+	Versions string
+	// Cluster and Generation are the cluster the driver holds to and its generation, sixteen
+	// bytes each, once it met one.
+	Cluster    string
+	Generation string
 }
 
 // The fields of a Hello that are ways of logging in: the first is the password, and the
@@ -2257,7 +2487,35 @@ type Welcome struct {
 	// password or the server starts again, and is of no use without the password. (Bytes,
 	// kept in a string.)
 	Ticket string
+
+	// What a node of a cluster says beside; a Server sets none of it. Each is its own memory.
+	//
+	// Cluster is the cluster's identifier and Generation its generation, sixteen bytes each:
+	// what a driver tells two clusters, and two generations of one, apart by.
+	// GenerationNumber is the generation's number, for people: it is what an error shows.
+	Cluster          []byte
+	Generation       []byte
+	GenerationNumber uint64
+	// NodeName is this node's name, as Nodes has it.
+	NodeName string
+	// Nodes holds the nodes of the cluster, this one among them, and the revision of their
+	// list. A revision without nodes says the list did not fit the welcome: the driver asks
+	// Nodes.
+	Nodes NodeList
+	// Position is the entry of the cluster's own group as this node applied it, in the
+	// position's form.
+	Position []byte
+	// Ended holds the labels that are ended, sixteen bytes each.
+	Ended [][]byte
+	// Versions holds the versions of the position's form this node reads, a byte a version.
+	Versions []byte
+	// Draining says the node is draining.
+	Draining bool
 }
+
+// WelcomeMost is the longest a welcome may be: what a driver reads before it knows the limits
+// of its session.
+const WelcomeMost = LoginFrame
 
 // Append appends the message to b.
 func (m *Hello) Append(b []byte) []byte {
@@ -2273,7 +2531,10 @@ func (m *Hello) Append(b []byte) []byte {
 		b = putString(b, 3, m.Ticket)
 		b = shut(b, at)
 	}
-	return b
+	b = putString(b, 16, m.Position)
+	b = putString(b, 17, m.Versions)
+	b = putString(b, 18, m.Cluster)
+	return putString(b, 19, m.Generation)
 }
 
 // Decode reads the message from b and reports whether b is one.
@@ -2339,6 +2600,26 @@ func (m *Hello) Decode(b []byte) bool {
 				}
 			}
 			d.bad = d.bad || body.bad
+		case 16:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Position = string(d.bytes(how))
+		case 17:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Versions = string(d.bytes(how))
+		case 18:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Cluster = string(d.bytes(how))
+		case 19:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Generation = string(d.bytes(how))
 		default:
 			if field > LoginFieldFirst && field <= LoginFieldLast {
 				m.OtherLogin = true
@@ -2358,13 +2639,27 @@ func (m *Welcome) Append(b []byte) []byte {
 	b = putUint(b, 6, uint64(m.IdleSeconds))
 	b = putUint(b, 7, uint64(m.MaxCursors))
 	b = putUint(b, 8, m.MaxRequest)
-	return putString(b, 9, m.Ticket)
+	b = putString(b, 9, m.Ticket)
+	b = putBytes(b, 10, m.Cluster)
+	b = putBytes(b, 11, m.Generation)
+	b = putString(b, 12, m.NodeName)
+	if len(m.Nodes.Nodes) > 0 || m.Nodes.Revision != 0 {
+		b = m.Nodes.put(b, 13)
+	}
+	b = putBytes(b, 14, m.Position)
+	for _, label := range m.Ended {
+		b = setBytes(b, 15, label)
+	}
+	b = putBytes(b, 16, m.Versions)
+	b = putBool(b, 17, m.Draining)
+	return putUint(b, 18, m.GenerationNumber)
 }
 
 // Decode reads the message from b and reports whether b is one.
 func (m *Welcome) Decode(b []byte) bool {
 	*m = Welcome{}
-	d := decoder{b: b}
+	bud := budget{room: DefaultRoom}
+	d := decoder{b: b, bud: &bud}
 	for {
 		field, how, ok := d.next()
 		if !ok {
@@ -2416,6 +2711,56 @@ func (m *Welcome) Decode(b []byte) bool {
 				continue
 			}
 			m.Ticket = string(d.bytes(how))
+		case 10:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Cluster = bytes.Clone(d.bytes(how))
+		case 11:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Generation = bytes.Clone(d.bytes(how))
+		case 12:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.NodeName = d.text(how)
+		case 13:
+			body, ok := d.inner(how)
+			if !ok {
+				continue
+			}
+			m.Nodes.decode(&body)
+			d.bad = d.bad || body.bad
+		case 14:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Position = bytes.Clone(d.bytes(how))
+		case 15:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			if !d.take(unsafe.Sizeof([]byte{})) {
+				continue
+			}
+			m.Ended = append(m.Ended, bytes.Clone(d.bytes(how)))
+		case 16:
+			if !d.is(how, asBytes) {
+				continue
+			}
+			m.Versions = bytes.Clone(d.bytes(how))
+		case 17:
+			if !d.is(how, asVarint) {
+				continue
+			}
+			m.Draining = d.bool(how)
+		case 18:
+			if !d.is(how, asVarint) {
+				continue
+			}
+			m.GenerationNumber = d.uint(how)
 		default:
 			d.skip(how)
 		}
@@ -2528,8 +2873,32 @@ func (m *Batch) size() int {
 	return n
 }
 
-// Append appends the response to b.
+// Append appends the response to b: the answer, then what a node of a cluster says beside it.
 func (m *Response) Append(b []byte) []byte {
+	b = m.result(b)
+	if m.Position == nil && m.NodesRevision == 0 && !m.Draining && m.Ended == nil {
+		return b
+	}
+	return AppendBeside(b, m.Position, m.NodesRevision, m.Draining, m.Ended)
+}
+
+// AppendBeside appends, to an answer that was written, what a node of a cluster says beside
+// any answer: entries for the driver's position, the revision of the list of nodes when the
+// session was not told it, that the node is draining, and the labels that are ended. An answer
+// written a document at a time (EndBatch) takes it the same way. Once for an answer: of two
+// positions a reader keeps the second alone.
+func AppendBeside(b []byte, position []byte, nodesRevision uint64, draining bool, ended [][]byte) []byte {
+	b = putBytes(b, 256, position)
+	b = putUint(b, 257, nodesRevision)
+	b = putBool(b, 258, draining)
+	for _, label := range ended {
+		b = setBytes(b, 259, label)
+	}
+	return b
+}
+
+// result appends the answer itself.
+func (m *Response) result(b []byte) []byte {
 	switch m.Result {
 	case ResultError:
 		var at int
@@ -2657,6 +3026,8 @@ func (m *Response) Append(b []byte) []byte {
 		return putString(b, 4, m.Batch.NextPage)
 	case ResultText:
 		return setString(b, 8, m.Text)
+	case ResultNodes:
+		return m.Nodes.put(b, 18)
 	}
 	return b
 }
@@ -2703,6 +3074,7 @@ func EndBatch(b []byte, cursor uint64) (buf, msg []byte) {
 // does not know has Result zero.
 func (m *Response) Decode(b []byte) bool {
 	m.Result = 0
+	m.Position, m.NodesRevision, m.Draining, m.Ended = nil, 0, false, nil
 	bud := budget{room: m.Room}
 	if bud.room <= 0 {
 		bud.room = max(DefaultRoom, 16*len(b))
@@ -2715,10 +3087,38 @@ func (m *Response) Decode(b []byte) bool {
 			return !d.bad
 		}
 		if field > 255 {
-			d.skip(how)
+			// The answer's own fields, which lie beside whatever kind it holds.
+			switch field {
+			case 256:
+				if d.is(how, asBytes) {
+					m.Position = d.bytes(how)
+				}
+			case 257:
+				if d.is(how, asVarint) {
+					m.NodesRevision = d.uint(how)
+				}
+			case 258:
+				if d.is(how, asVarint) {
+					m.Draining = d.bool(how)
+				}
+			case 259:
+				if d.is(how, asBytes) && d.take(unsafe.Sizeof([]byte{})) {
+					m.Ended = append(m.Ended, bytes.Clone(d.bytes(how)))
+				}
+			default:
+				d.skip(how)
+			}
 			continue
 		}
 		switch Result(field) {
+		case ResultNodes:
+			body, ok := d.inner(how)
+			if !ok {
+				continue
+			}
+			m.Result = ResultNodes
+			m.Nodes.decode(&body)
+			d.bad = d.bad || body.bad
 		case ResultError:
 			body, ok := d.inner(how)
 			if !ok {

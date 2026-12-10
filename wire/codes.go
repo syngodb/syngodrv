@@ -42,6 +42,34 @@ const (
 	CodePassphrase      uint32 = 45
 )
 
+// What only a cluster says.
+const (
+	CodeNotFresh        uint32 = 46
+	CodeNoMajority      uint32 = 47
+	CodeNotComplete     uint32 = 48
+	CodeClocksDisagree  uint32 = 49
+	CodePositionUnknown uint32 = 50
+	CodePositionLost    uint32 = 51
+)
+
+// What may be done again after an error (Error.Again). It is a permission, set only where the
+// moment or the node refused: a value nobody knows is none.
+const (
+	AgainNone uint32 = 0
+	// AgainRequest: the request did nothing and may be sent again, here or at another node; one
+	// that stands on its session (a transaction, a cursor, an upload) on that session only.
+	AgainRequest uint32 = 1
+	// AgainFunction: the transaction is over and nothing of it was written; its function may be
+	// run again from its Begin. The request itself is never sent again.
+	AgainFunction uint32 = 2
+)
+
+// What will do for the answer to a read (Request.WillDo), as bits.
+const (
+	WillDoStale   uint32 = 1
+	WillDoPartial uint32 = 2
+)
+
 // The roles of a session.
 const (
 	RoleNone  uint8 = 0
@@ -80,4 +108,5 @@ const (
 	DetailQuery     uint8 = 5
 	DetailConflict  uint8 = 6
 	DetailWait      uint8 = 7
+	DetailLost      uint8 = 9
 )
