@@ -703,11 +703,11 @@ func TestAttack10DAnAnswerUnderAnotherNumber(t *testing.T) {
 	})
 	// The connection has lived long: its numbers are past 32 bits.
 	c.mu.Lock()
-	if len(c.idle) != 1 {
+	if len(c.places[0].idle) != 1 {
 		c.mu.Unlock()
-		t.Fatalf("the premise of this test does not hold: %d connections wait in the pool", len(c.idle))
+		t.Fatalf("the premise of this test does not hold: %d connections wait in the pool", len(c.places[0].idle))
 	}
-	c.idle[0].number = 1<<32 + 10
+	c.places[0].idle[0].number = 1<<32 + 10
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -751,7 +751,7 @@ func TestAttack10DAFrameCutInTheMiddle(t *testing.T) {
 		t.Errorf("the ping ended with %v, and it was the caller's time that ended", err)
 	}
 	c.mu.Lock()
-	waiting := len(c.idle)
+	waiting := len(c.places[0].idle)
 	c.mu.Unlock()
 	if waiting != 0 || len(c.slots) != 0 {
 		t.Errorf("the connection whose frame was cut is kept: %d wait in the pool, %d places are taken", waiting, len(c.slots))

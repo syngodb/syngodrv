@@ -19,7 +19,13 @@ func TestAnErrorOfTheServerSaysItsCode(t *testing.T) {
 		{wire.CodeNoDatabase, ErrNoDatabase},
 		{wire.CodeUnsupported, ErrUnsupported},
 		{wire.CodePassphrase, ErrPassphrase},
-		{46, ErrServer},
+		{wire.CodeNotFresh, ErrNotFresh},
+		{wire.CodeNoMajority, ErrNoMajority},
+		{wire.CodeNotComplete, ErrNotComplete},
+		{wire.CodeClocksDisagree, ErrClocksDisagree},
+		{wire.CodePositionUnknown, ErrPositionUnknown},
+		{wire.CodePositionLost, ErrPositionLost},
+		{52, ErrServer},
 		{9999, ErrServer},
 	} {
 		err := errorOf(&wire.Error{Code: c.code, Message: "what the server said"})

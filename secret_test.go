@@ -16,15 +16,15 @@ import (
 // the connection waits in the pool. It is wiped once the request was exchanged.
 func TestAConnectionKeepsNoPasswordInTheMemoryItWritesFrom(t *testing.T) {
 	const old, secret = "the password this user had until now", "the password this user is given from now on"
-	c := &Client{slots: make(chan struct{}, 8)}
+	c := bare(8)
 	c.cfg.user, c.cfg.password, c.cfg.hasLogin = "ann", old, true
 	near, far := net.Pipe()
 	t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
 	_, _, _, epoch := c.login()
-	cn := &conn{client: c, nc: near, in: wire.NewReader(near), epoch: epoch, used: time.Now()}
+	cn := &conn{client: c, at: c.places[0], nc: near, in: wire.NewReader(near), epoch: epoch, used: time.Now()}
 	cn.welcome.MaxFrame, cn.welcome.MaxMessage = wire.MaxFrame, 32<<20
 	cn.in.Limits(int(cn.welcome.MaxFrame), int(cn.welcome.MaxMessage))
-	c.idle = append(c.idle, cn)
+	c.places[0].idle = append(c.places[0].idle, cn)
 	// A server that takes every request.
 	go func() {
 		in := wire.NewReader(far)
@@ -44,8 +44,8 @@ func TestAConnectionKeepsNoPasswordInTheMemoryItWritesFrom(t *testing.T) {
 	if err := c.PutUser(ctx, "bob", Read, secret); err != nil {
 		t.Fatalf("the user: %v", err)
 	}
-	if len(c.idle) != 1 || c.idle[0] != cn {
-		t.Fatalf("the premise of this test does not hold: the connection is not back in the pool (%d there)", len(c.idle))
+	if len(c.places[0].idle) != 1 || c.places[0].idle[0] != cn {
+		t.Fatalf("the premise of this test does not hold: the connection is not back in the pool (%d there)", len(c.places[0].idle))
 	}
 	if bytes.Contains(cn.out[:cap(cn.out)], []byte(secret)) {
 		t.Errorf("the connection that is back in the pool keeps the password of a user in the memory its requests are written from")

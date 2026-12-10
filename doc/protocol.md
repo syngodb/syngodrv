@@ -587,11 +587,15 @@ What holds for all of it:
   itself was refused. A request that stands on its session (inside a transaction, on a cursor,
   in an upload) is sent again on that session only, never elsewhere. The function of a
   transaction is run again from a new `Begin`; this comes with `TX_EXPIRED` where a pen was
-  lost or handed on. A value a driver does not know is none: it reports the error. A driver
-  bounds how often it does again by itself.
+  lost or handed on. With it the transaction is over at the node and its session stands in
+  none: a driver ends its own transaction there and sends nothing more of it, where a write
+  that followed would be written alone. A value a driver does not know is none: it reports
+  the error. A driver bounds how often it does again by itself.
 - **After `NOT_FRESH` or `NO_MAJORITY` a driver sends again, at another node**, a request that
   only reads, whatever the error says of doing again, and anything else only as field 8
-  allows.
+  allows. A hello refused so is made again at another node. A commit refused so did nothing
+  and left its session in the transaction: a driver settles that session with a rollback, and
+  may run the transaction's function again at another node.
 - **A `Begin` refused while a pen is handed on is answered `BUSY` with its wait**, as a Server
   refuses what it has no room for: the driver waits and sends it again on the same session. A
   node says `BUSY` only where waiting at that node ends within a time it states.

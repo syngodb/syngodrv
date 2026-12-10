@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -33,7 +34,7 @@ func TestAddresses(t *testing.T) {
 		"syngodb+unix:///run/syngod.sock":           {network: "unix", address: socketPath("/run/syngod.sock", runtime.GOOS == "windows")},
 		"syngodb+unix:///run/s.sock?database=main":  {network: "unix", address: socketPath("/run/s.sock", runtime.GOOS == "windows"), database: "main"},
 	} {
-		if got, err := parse(text); err != nil || got != want {
+		if got, err := parse(text); err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: %+v, %v", text, got, err)
 		}
 	}

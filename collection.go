@@ -28,6 +28,13 @@ func (c *Collection) call(ctx context.Context, safe bool, fill func(req *wire.Re
 	if c.tx != nil {
 		return c.tx.call(ctx, fill, read)
 	}
+	if willDo := c.db.willDo; willDo != 0 && safe {
+		asked := fill
+		fill = func(req *wire.Request) {
+			asked(req)
+			req.WillDo = willDo
+		}
+	}
 	return c.db.client.call(ctx, c.db.name, safe, fill, read)
 }
 

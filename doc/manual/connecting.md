@@ -34,6 +34,7 @@ that is no database's shows at the first request, as an error that is
 | `syngodbs://host` | the same, on port 31415 |
 | `syngodbs://host?insecure=true` | the same, whatever certificate the server shows |
 | `syngodb://host:port` | TCP without TLS, which a server takes from its own machine only, unless its configuration says otherwise |
+| `syngodbs://host1,host2:port,host3` | several nodes of a cluster, separated by commas: see [Clusters](clusters.md) |
 | `syngodb+unix:///path/to/sock` | the Unix socket of a server on the same machine |
 | `syngodb+unix:///C:/path/to/sock` | the same on Windows |
 

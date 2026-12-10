@@ -17,15 +17,15 @@ import (
 // it either, for as long as the connection lives.
 func TestAttack6BAPooledConnectionKeepsNoPassphrase(t *testing.T) {
 	const secret = "the passphrase of another server"
-	c := &Client{slots: make(chan struct{}, 8)}
+	c := bare(8)
 	c.cfg.user, c.cfg.password, c.cfg.hasLogin = "ann", "a password", true
 	near, far := net.Pipe()
 	t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
 	_, _, _, epoch := c.login()
-	cn := &conn{client: c, nc: near, in: wire.NewReader(near), epoch: epoch, used: time.Now()}
+	cn := &conn{client: c, at: c.places[0], nc: near, in: wire.NewReader(near), epoch: epoch, used: time.Now()}
 	cn.welcome.MaxFrame, cn.welcome.MaxMessage = wire.MaxFrame, 32<<20
 	cn.in.Limits(int(cn.welcome.MaxFrame), int(cn.welcome.MaxMessage))
-	c.idle = append(c.idle, cn)
+	c.places[0].idle = append(c.places[0].idle, cn)
 	// A server that takes every request.
 	go func() {
 		in := wire.NewReader(far)
@@ -44,8 +44,8 @@ func TestAttack6BAPooledConnectionKeepsNoPassphrase(t *testing.T) {
 	if err := c.Restore(context.Background(), "shop", strings.NewReader(strings.Repeat("what is restored. ", 60)), BackupPassphrase(secret)); err != nil {
 		t.Fatalf("the restore: %v", err)
 	}
-	if len(c.idle) != 1 || c.idle[0] != cn {
-		t.Fatalf("the premise of this test does not hold: the connection is not back in the pool (%d there)", len(c.idle))
+	if len(c.places[0].idle) != 1 || c.places[0].idle[0] != cn {
+		t.Fatalf("the premise of this test does not hold: the connection is not back in the pool (%d there)", len(c.places[0].idle))
 	}
 	if cn.req.Restore.Passphrase != "" {
 		t.Errorf("the connection that is back in the pool keeps the request that began the restore, with its passphrase: %q", cn.req.Restore.Passphrase)

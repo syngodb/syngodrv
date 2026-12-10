@@ -67,6 +67,9 @@ type ServerError struct {
 	// error is then ErrServer, and the number is what tells it from another.
 	Code uint32
 	of   error
+	// again is what the node said may be done again after the error (wire.AgainRequest,
+	// wire.AgainFunction), for a cluster.
+	again uint32
 }
 
 // Error is what the server said.
@@ -112,8 +115,20 @@ func errorOf(e *wire.Error) error {
 		// Only a login is answered so for good, and only once the caller's time has ended:
 		// until then it is asked again (see dial). The server had no turn for it.
 		of = ErrConnection
+	case wire.CodeNotFresh:
+		of = ErrNotFresh
+	case wire.CodeNoMajority:
+		of = ErrNoMajority
+	case wire.CodeNotComplete:
+		of = ErrNotComplete
+	case wire.CodeClocksDisagree:
+		of = ErrClocksDisagree
+	case wire.CodePositionUnknown:
+		of = ErrPositionUnknown
+	case wire.CodePositionLost:
+		of = ErrPositionLost
 	}
-	return &ServerError{Message: e.Message, Code: e.Code, of: of}
+	return &ServerError{Message: e.Message, Code: e.Code, of: of, again: e.Again}
 }
 
 // Option configures a client at Connect, or a database handle at Open. Both open well with a
@@ -135,6 +150,8 @@ type config struct {
 	// message is the longest message the client takes or sends, when the program says one:
 	// see MaxMessage.
 	message int64
+	// strict says the client holds to the addresses it was given: see Strict.
+	strict bool
 }
 
 // Login is the user and the password the client logs in with. They are given here and never in
@@ -199,6 +216,10 @@ type address struct {
 	// secure says the connection is made with TLS, and insecure that whatever certificate the
 	// server shows is taken.
 	secure, insecure bool
+	// others are the further addresses of one that names several nodes of a cluster, and
+	// strict says the address asks the client to hold to those it names (see Strict).
+	others []address
+	strict bool
 }
 
 // said is an address as an error names it: as it was given, but for what may be a password.
@@ -222,9 +243,36 @@ func said(text string) string {
 //	syngodb://host[:port][/database]                    TCP without
 //	syngodb+unix:///path/to/socket[?database=name]      the Unix socket of the same machine
 //
+// Several nodes of a cluster are named in one address, separated by commas, each with its own
+// port or the default: syngodbs://a.example,b.example:31416,c.example/database. One is enough:
+// a cluster's node tells the client of the others. ?strict=true holds the client to the nodes
+// the address names (see Strict).
+//
 // On Windows the path of a socket is written as in the address of any file, with its drive after
 // the third stroke: syngodb+unix:///C:/path/to/socket.
 func parse(text string) (address, error) {
+	if at := strings.Index(text, "://"); at > 0 && strings.HasPrefix(text, "syngodb") && !strings.HasPrefix(text, "syngodb+") && !strings.Contains(text, "@") {
+		rest := text[at+3:]
+		end := strings.IndexAny(rest, "/?#")
+		if end < 0 {
+			end = len(rest)
+		}
+		if hosts := strings.Split(rest[:end], ","); len(hosts) > 1 {
+			var where address
+			for i, host := range hosts {
+				one, err := parse(text[:at+3] + host + rest[end:])
+				if err != nil {
+					return address{}, fmt.Errorf("syngodrv: %s names several nodes, and what stands between two commas is not host[:port]", said(text))
+				}
+				if i == 0 {
+					where = one
+				} else {
+					where.others = append(where.others, one)
+				}
+			}
+			return where, nil
+		}
+	}
 	u, err := url.Parse(text)
 	if err != nil {
 		// Neither the address nor what the parser says of it is repeated: the parser names
@@ -240,10 +288,14 @@ func parse(text string) (address, error) {
 	case "syngodb", "syngodbs":
 		where := address{network: "tcp", host: u.Hostname(), database: strings.TrimPrefix(u.Path, "/"), secure: u.Scheme == "syngodbs"}
 		for name, values := range query {
-			if name != "insecure" || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
-				return address{}, fmt.Errorf("syngodrv: %s: all that may follow the question mark is insecure=true", said(text))
+			if (name != "insecure" && name != "strict") || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+				return address{}, fmt.Errorf("syngodrv: %s: all that may follow the question mark is insecure=true and strict=true", said(text))
 			}
-			where.insecure = values[0] == "true"
+			if name == "strict" {
+				where.strict = values[0] == "true"
+			} else {
+				where.insecure = values[0] == "true"
+			}
 		}
 		switch {
 		case where.host == "" || u.Fragment != "":
@@ -274,8 +326,20 @@ type Client struct {
 	cfg  config
 	tls  *tls.Config
 
-	mu     sync.Mutex
-	idle   []*conn
+	mu sync.Mutex
+	// places are the nodes the client may ask: those of its address, and for a cluster those
+	// its nodes told of. The connections that wait to be used wait at their place.
+	places []*place
+	// cl is what the client holds of the cluster it met, and pos what it was told of the
+	// cluster's order, which it sends with every request (see cluster.go, position.go).
+	cl  cluster
+	pos *position
+	// sent counts the requests sent since the loop last looked: a client that sends nothing
+	// asks for the list of nodes by itself.
+	sent atomic.Uint64
+	// named says the program's TLS rules name the server themselves: no place's host is put
+	// in their stead.
+	named  bool
 	closed bool
 	// epoch counts the passwords the client has logged in with: a connection that came in with
 	// one before the last is not used again (see newPassword).
@@ -339,12 +403,18 @@ func Connect(ctx context.Context, addr string, options ...Option) (*Client, erro
 }
 
 func connect(ctx context.Context, where address, options []Option) (*Client, error) {
-	c := &Client{addr: where}
+	c := &Client{addr: where, pos: newPosition()}
 	for _, option := range options {
 		if option != nil {
 			option(&c.cfg)
 		}
 	}
+	c.cfg.strict = c.cfg.strict || where.strict
+	c.places = []*place{{addr: where, given: true}}
+	for _, other := range where.others {
+		c.places = append(c.places, &place{addr: other, given: true})
+	}
+	c.places[0].addr.others = nil
 	if c.cfg.pool <= 0 {
 		c.cfg.pool = max(16, 4*runtime.GOMAXPROCS(0))
 	}
@@ -353,7 +423,7 @@ func connect(ctx context.Context, where address, options []Option) (*Client, err
 		if c.tls = c.cfg.tls.Clone(); c.tls == nil {
 			c.tls = &tls.Config{}
 		}
-		if c.tls.ServerName == "" {
+		if c.named = c.tls.ServerName != ""; !c.named {
 			c.tls.ServerName = where.host
 		}
 		if c.cfg.certFile != "" {
@@ -386,8 +456,52 @@ func connect(ctx context.Context, where address, options []Option) (*Client, err
 	if err != nil {
 		return nil, err
 	}
+	first := cn.at
 	c.give(cn)
+	// Given several addresses, the client asks two before it serves: two nodes that are of
+	// two clusters, or of two generations of one, are refused here and not found out later.
+	// A second that cannot be reached holds nothing up: one node serves.
+	for _, p := range c.given() {
+		if p == first || c.isAside(p) {
+			// The node that welcomed the client, and one that was asked before it and did not.
+			continue
+		}
+		// Half of the time that is left: a second that answers nothing does not take the
+		// program's whole time.
+		second, err, how := c.reach(ctx, p, true)
+		if err == nil {
+			c.park(second)
+			break
+		}
+		switch how {
+		case theirs:
+			_ = c.Close()
+			return nil, err
+		case gone:
+			c.setAside(p)
+		}
+	}
 	return c, nil
+}
+
+// isAside says a place is set aside.
+func (c *Client) isAside(p *place) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return p.aside
+}
+
+// given are the places of the addresses the program gave.
+func (c *Client) given() []*place {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*place
+	for _, p := range c.places {
+		if p.given {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // trusted is how long a connection may have waited in the pool and still be handed a write
@@ -412,10 +526,7 @@ func (c *Client) take(ctx context.Context) (*conn, error) {
 		<-c.slots
 		return nil, syngo.ErrClosed
 	}
-	if cn := c.pooled(time.Now()); cn != nil {
-		return cn, nil
-	}
-	cn, err := c.dial(ctx)
+	cn, err := c.from(ctx, nil, false)
 	if err != nil {
 		<-c.slots
 		return nil, err
@@ -423,22 +534,72 @@ func (c *Client) take(ctx context.Context) (*conn, error) {
 	return cn, nil
 }
 
+// from gives a connection to the best place that was not tried yet for the request: one that
+// waits there, unless only a new one will do (made), or a new one. A place that cannot be
+// reached, or that refuses the hello because it is behind, cut off or stopping, is set aside
+// and the next is asked: the program sees an error only when no place answers, or when a node
+// refuses what the program itself said (its login, its cluster).
+func (c *Client) from(ctx context.Context, tried map[*place]bool, made bool) (*conn, error) {
+	var last error
+	for {
+		p := c.pick(tried)
+		if p == nil {
+			if last == nil {
+				last = fmt.Errorf("%w: every node was asked", ErrConnection)
+			}
+			return nil, last
+		}
+		if !made {
+			if cn := c.pooled(p, time.Now()); cn != nil {
+				if cn.later {
+					// The node told of a later list on this connection while a transaction
+					// or an answer held it: it is asked for before anything else.
+					if c.nodes(ctx, cn) != nil {
+						cn.close()
+						continue
+					}
+				}
+				return cn, nil
+			}
+		}
+		cn, err, how := c.reach(ctx, p, c.another(tried, p))
+		if err == nil {
+			return cn, nil
+		}
+		switch how {
+		case theirs:
+			if errors.Is(err, ErrOtherCluster) {
+				// The program is shown where the address leads, and the client does not stay
+				// there: the place is asked again only when no other serves.
+				c.setAside(p)
+			}
+			return nil, err
+		case gone:
+			c.setAside(p)
+		}
+		if tried == nil {
+			tried = map[*place]bool{}
+		}
+		tried[p], last = true, err
+	}
+}
+
 // pooled takes out of the pool a connection that can be used, or returns nil when the pool
 // holds none. The connection used last is taken first: it is the one most surely alive. One
 // the server may be about to close for its silence is not trusted with a request, and one that
 // came in with a password the client has changed since is closed by the server, or about to
 // be: both are closed here, and the next is looked at.
-func (c *Client) pooled(now time.Time) *conn {
+func (c *Client) pooled(p *place, now time.Time) *conn {
 	for {
 		c.mu.Lock()
-		n := len(c.idle)
+		n := len(p.idle)
 		if n == 0 {
 			c.mu.Unlock()
 			return nil
 		}
-		cn := c.idle[n-1]
-		c.idle[n-1] = nil
-		c.idle = c.idle[:n-1]
+		cn := p.idle[n-1]
+		p.idle[n-1] = nil
+		p.idle = p.idle[:n-1]
 		epoch := c.epoch
 		c.mu.Unlock()
 		if limit := time.Duration(cn.welcome.IdleSeconds) * time.Second; cn.epoch != epoch || (limit > 0 && now.Sub(cn.used) > limit-limit/4) {
@@ -453,12 +614,40 @@ func (c *Client) pooled(now time.Time) *conn {
 // again makes a new connection in the place of one that failed, which is closed.
 func (c *Client) again(ctx context.Context, failed *conn) (*conn, error) {
 	failed.close()
-	cn, err := c.dial(ctx)
+	// A new connection, never another that waited: what waits may be as dead as the one that
+	// failed, and a request is sent once more only on a connection that is known to be alive.
+	cn, err := c.from(ctx, nil, true)
 	if err != nil {
 		<-c.slots
 		return nil, err
 	}
 	return cn, nil
+}
+
+// other gives a connection to another place than those tried, in the place of one whose node
+// said to go elsewhere, which goes back to wait and is set aside.
+func (c *Client) other(ctx context.Context, was *conn, tried map[*place]bool) (*conn, error) {
+	tried[was.at] = true
+	c.setAside(was.at)
+	c.park(was)
+	cn, err := c.from(ctx, tried, false)
+	if err != nil {
+		<-c.slots
+		return nil, err
+	}
+	return cn, nil
+}
+
+// more says a place is left that was not tried for the request.
+func (c *Client) more(tried map[*place]bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.places {
+		if !tried[p] && !p.gone {
+			return true
+		}
+	}
+	return false
 }
 
 // give puts a connection back in the pool, or closes it when it is of no further use.
@@ -469,19 +658,35 @@ func (c *Client) give(cn *conn) {
 		<-c.slots
 		return
 	}
-	cn.used = time.Now()
-	c.mu.Lock()
-	if c.closed || cn.epoch != c.epoch {
-		// The client is closed, or the connection came in with a password the client has
-		// changed since: the server ends such a session.
-		c.mu.Unlock()
+	c.park(cn)
+	<-c.slots
+}
+
+// park has a connection wait at its place, or closes it when it is of no further use: the
+// client is closed, the connection came in with a password the client has changed since (the
+// server ends such a session), or the cluster no longer names its node.
+func (c *Client) park(cn *conn) {
+	if cn.broken {
 		_ = cn.nc.Close()
-		<-c.slots
 		return
 	}
-	c.idle = append(c.idle, cn)
+	cn.held, cn.used = false, time.Now()
+	c.mu.Lock()
+	if c.closed || cn.epoch != c.epoch || cn.at.gone {
+		c.mu.Unlock()
+		_ = cn.nc.Close()
+		return
+	}
+	cn.at.idle = append(cn.at.idle, cn)
 	c.mu.Unlock()
-	<-c.slots
+}
+
+// waiting takes every connection that waits out of the client. Called with its lock held.
+func (c *Client) waiting() (idle []*conn) {
+	for _, p := range c.places {
+		idle, p.idle = append(idle, p.idle...), nil
+	}
+	return idle
 }
 
 // Close closes the connections of the client. Every later operation, on the client and on the
@@ -490,8 +695,11 @@ func (c *Client) give(cn *conn) {
 // is never ended keeps it until the server ends the transaction and closes the silent session.
 func (c *Client) Close() error {
 	c.mu.Lock()
-	idle := c.idle
-	c.idle, c.closed = nil, true
+	idle := c.waiting()
+	if c.cl.looping && !c.closed {
+		close(c.cl.stop)
+	}
+	c.closed = true
 	c.mu.Unlock()
 	for _, cn := range idle {
 		_ = cn.nc.Close()
@@ -530,10 +738,26 @@ func (c *Client) do(ctx context.Context, database string, safe bool, fill func(r
 	}
 	fill(cn.begin(database))
 	err = cn.exchange(ctx)
-	if err != nil && !cn.fresh && (unsent(err) || (safe && died(err) && ctx.Err() == nil)) {
-		// A connection that waited in the pool and is dead: the request never reached the
-		// server, or asked for nothing that could have been done twice. Once more, on a new one.
+	if err != nil && (!cn.fresh || c.clustered()) && (unsent(err) || (safe && died(err) && ctx.Err() == nil)) {
+		// A connection that waited in the pool and is dead, or, in a cluster, a node that
+		// died under a session just made: the request never reached the server, or asked for
+		// nothing that could have been done twice. Once more, on a new one.
 		if cn, err = c.again(ctx, cn); err != nil {
+			return err
+		}
+		fill(cn.begin(database))
+		err = cn.exchange(ctx)
+	}
+	// A node of a cluster that is behind, or cut off from most of it, says so: the request is
+	// asked of another node, each once, where it only reads or the node said it may be sent
+	// again.
+	for tried := map[*place]bool{}; elsewhere(err, safe) && !cn.held; {
+		tried[cn.at] = true
+		if !c.more(tried) {
+			break
+		}
+		var moved error
+		if cn, moved = c.other(ctx, cn, tried); moved != nil {
 			return err
 		}
 		fill(cn.begin(database))
@@ -541,6 +765,14 @@ func (c *Client) do(ctx context.Context, database string, safe bool, fill func(r
 	}
 	if err == nil && read != nil {
 		read(&cn.resp)
+	}
+	if err == nil && cn.later {
+		// The node told of a later list of nodes: it is asked for here, once, on the
+		// connection that told of it.
+		cn.later = false
+		if c.nodes(ctx, cn) != nil {
+			cn.broken = true
+		}
 	}
 	c.give(cn)
 	return lost(err, safe)

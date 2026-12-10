@@ -242,6 +242,9 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 	send := func() error {
 		req := p.cn.begin(q.c.db.name)
 		req.Op, req.Query = wire.OpQuery, *m
+		if tx == nil {
+			req.WillDo = q.c.db.willDo
+		}
 		p.cn.most = p.left
 		return p.cn.exchange(ctx)
 	}
@@ -253,8 +256,24 @@ func (q *Query) open(ctx context.Context, ids bool) (p *pulled, docs []*syngo.Do
 		}
 		err = send()
 	}
+	// A node of a cluster that is behind, or cut off, says so before it answered anything: the
+	// query is asked of another node.
+	for tried := map[*place]bool{}; p.own && elsewhere(err, true); {
+		client := q.c.db.client
+		tried[p.cn.at] = true
+		if !client.more(tried) {
+			break
+		}
+		cn, moved := client.other(ctx, p.cn, tried)
+		if moved != nil {
+			p.cn = nil
+			return nil, nil, nil, lost(err, true)
+		}
+		p.cn = cn
+		err = send()
+	}
 	if err != nil {
-		p.fail()
+		p.fail(err)
 		return nil, nil, nil, lost(err, true)
 	}
 	docs, names = p.batch()
@@ -307,7 +326,7 @@ func (p *pulled) next(ctx context.Context) (docs []*syngo.Document, names []stri
 	}
 	p.cn.most = p.left
 	if err := p.cn.exchange(ctx); err != nil {
-		if !p.cn.broken && p.cursor != 0 {
+		if !p.cn.broken && p.cursor != 0 && p.cn.again != wire.AgainFunction {
 			// The request for the next part failed and the connection is whole: the request
 			// never left, or was given up on the way. The answer is still open on the server,
 			// and the connection goes back to the pool, or on with its transaction: the server
@@ -315,7 +334,7 @@ func (p *pulled) next(ctx context.Context) (docs []*syngo.Document, names []stri
 			// one nobody pulls would hold a place until the server gives it up.
 			p.close()
 		} else {
-			p.fail()
+			p.fail(err)
 		}
 		return nil, nil, lost(err, true)
 	}
@@ -367,15 +386,17 @@ func (p *pulled) close() {
 	p.done()
 }
 
-// fail ends an answer whose request failed.
-func (p *pulled) fail() {
+// fail ends an answer whose request failed with err, just now. Inside a transaction it ends
+// the transaction with it where the node said the transaction is over, or the session is
+// lost: as a request of the transaction does (Tx.call).
+func (p *pulled) fail(err error) {
 	tx := p.q.c.tx
 	if tx != nil {
 		if p.cursor != 0 {
 			tx.cursors--
 		}
-		if p.cn.broken && tx.cn == p.cn {
-			tx.release()
+		if tx.cn == p.cn && !tx.over() && p.cn.broken {
+			tx.lose(err)
 		}
 	}
 	p.cursor = 0

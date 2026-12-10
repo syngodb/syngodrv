@@ -29,6 +29,7 @@ Two packages make a program:
 | [Transactions](transactions.md) | Changing several documents as one |
 | [Administration](administration.md) | Databases, users, identities, backup, restore, export, import |
 | [Errors and limits](errors_and_limits.md) | Every error a program can tell apart, and what the server bounds |
+| [Clusters](clusters.md) | SyngoDB Scale: one address for many nodes, reads that may be a little old, what differs from a server |
 
 ## Coming from version 6
 

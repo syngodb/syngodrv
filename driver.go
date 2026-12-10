@@ -16,6 +16,28 @@ type DB struct {
 	name   string
 	// own says the handle was made by Open, with a client that is its alone: Close closes it.
 	own bool
+	// willDo says what will do for the answers to what the handle reads: see Stale and Partial.
+	willDo uint32
+}
+
+// Stale returns a handle on the same database whose reads say that an answer which may be a
+// little old will do: a node of a cluster then answers from what it holds, without asking the
+// others first, as long as that is young enough and holds everything this client wrote or was
+// told of. Writes, and transactions that write, are as on the handle it came from. A Server
+// always answers with what is there, which is more than was asked.
+func (db *DB) Stale() *DB {
+	view := *db
+	view.own, view.willDo = false, db.willDo|wire.WillDoStale
+	return &view
+}
+
+// Partial returns a handle on the same database whose reads say that a part of the answer will
+// do where the whole cannot be given. In this release every answer is whole: the handle is
+// here so that a program written today says what it can live with.
+func (db *DB) Partial() *DB {
+	view := *db
+	view.own, view.willDo = false, db.willDo|wire.WillDoPartial
+	return &view
 }
 
 // Open makes a handle on one database of a server, for a program that uses no other:
@@ -56,7 +78,7 @@ func (db *DB) Collection(name string) *Collection { return &Collection{db: db, n
 
 // Collections lists the names of the collections, in order.
 func (db *DB) Collections(ctx context.Context) (names []string, err error) {
-	err = db.client.call(ctx, db.name, true, func(req *wire.Request) { req.Op = wire.OpCollections }, func(resp *wire.Response) {
+	err = db.client.call(ctx, db.name, true, func(req *wire.Request) { req.Op, req.WillDo = wire.OpCollections, db.willDo }, func(resp *wire.Response) {
 		names = append([]string(nil), resp.Names...)
 	})
 	return names, err
@@ -69,7 +91,7 @@ func (db *DB) DropCollection(ctx context.Context, name string) error {
 
 // Stats says what the database holds and how its memory is doing.
 func (db *DB) Stats(ctx context.Context) (stats syngo.Stats, err error) {
-	err = db.client.call(ctx, db.name, true, func(req *wire.Request) { req.Op = wire.OpStats }, func(resp *wire.Response) {
+	err = db.client.call(ctx, db.name, true, func(req *wire.Request) { req.Op, req.WillDo = wire.OpStats, db.willDo }, func(resp *wire.Response) {
 		stats = statsOf(&resp.Stats)
 	})
 	return stats, err
@@ -127,7 +149,7 @@ func (db *DB) Update(ctx context.Context, fn func(tx *Tx) error) error {
 		}
 	}()
 	for attempt := 1; ; attempt++ {
-		tx, err := db.beginOn(ctx, kept, false, attempt > 1)
+		tx, err := db.beginOn(ctx, kept, false, attempt > 1 && kept != nil)
 		kept = nil
 		if err != nil {
 			return err
@@ -136,9 +158,19 @@ func (db *DB) Update(ctx context.Context, fn func(tx *Tx) error) error {
 		err = run(tx, fn)
 		if err != nil {
 			tx.end(ctx, wire.OpRollback)
+			if tx.again && attempt < maxAttempts && ctx.Err() == nil {
+				// A node of a cluster said the transaction is over with nothing of it written,
+				// and that its function may be run again: the member that kept it is the
+				// group's pen no more.
+				continue
+			}
 			return err
 		}
 		if err = tx.end(ctx, wire.OpCommit); !errors.Is(err, syngo.ErrConflict) {
+			// Never after a commit that left and was not answered: it may have been made.
+			if err != nil && tx.again && !errors.Is(err, syngo.ErrOutcomeUnknown) && attempt < maxAttempts && ctx.Err() == nil {
+				continue
+			}
 			return err
 		}
 		kept, tx.lost = tx.lost, nil
@@ -207,14 +239,31 @@ func (db *DB) beginOn(ctx context.Context, cn *conn, readOnly, again bool) (*Tx,
 	fill := func() {
 		req := cn.begin(db.name)
 		req.Op, req.ReadOnly, req.Again = wire.OpBegin, readOnly, again && !pooled
+		if readOnly {
+			req.WillDo = db.willDo
+		}
 	}
 	fill()
 	err := cn.exchange(ctx)
-	if err != nil && pooled && !cn.fresh && (unsent(err) || (died(err) && ctx.Err() == nil)) {
+	if err != nil && pooled && (!cn.fresh || c.clustered()) && (unsent(err) || (died(err) && ctx.Err() == nil)) {
 		// A connection that died in the pool. A transaction that began and was never heard of
 		// again ends with its connection: beginning another is safe.
 		if cn, err = c.again(ctx, cn); err != nil {
 			return nil, err
+		}
+		fill()
+		err = cn.exchange(ctx)
+	}
+	// A node of a cluster that is behind, or cut off, says so before anything began: the
+	// transaction begins at another node.
+	for tried := map[*place]bool{}; pooled && elsewhere(err, true); {
+		tried[cn.at] = true
+		if !c.more(tried) {
+			break
+		}
+		var moved error
+		if cn, moved = c.other(ctx, cn, tried); moved != nil {
+			return nil, lost(err, true)
 		}
 		fill()
 		err = cn.exchange(ctx)
@@ -264,6 +313,9 @@ type Tx struct {
 	lost *conn
 	// cursors counts the answers that are being pulled inside the transaction.
 	cursors int
+	// again says a node of a cluster said the transaction is over, with nothing of it
+	// written, and that its function may be run again from a new Begin.
+	again bool
 }
 
 // Collection returns the collection with that name, as the transaction sees it.
@@ -276,14 +328,19 @@ func (tx *Tx) call(ctx context.Context, fill func(req *wire.Request), read func(
 	if tx.cn == nil {
 		return syngo.ErrTxDone
 	}
+	if tx.cn.broken {
+		// What the node said beside an earlier answer ended the session: nothing more is sent
+		// on it.
+		return tx.gone(errEnded)
+	}
 	fill(tx.cn.begin(tx.db.name))
 	err := tx.cn.exchange(ctx)
 	if err != nil {
+		if tx.over() {
+			return err
+		}
 		if tx.cn.broken {
-			// The connection is gone, and the transaction with it: the server ends what a
-			// session had open when the session ends, and nothing of it was written.
-			tx.release()
-			return fmt.Errorf("%w: the transaction is lost with it: %w", ErrConnection, unwrapped(err))
+			return tx.gone(err)
 		}
 		return err
 	}
@@ -291,6 +348,41 @@ func (tx *Tx) call(ctx context.Context, fill func(req *wire.Request), read func(
 		read(&tx.cn.resp)
 	}
 	return nil
+}
+
+// over takes, of the error a node just answered a request of the transaction with, the node's word
+// that the transaction is over with nothing of it written and that its function may be run
+// again. The node holds the session in no transaction from there, and the Tx is over with it:
+// what the function sends after this is not sent, where it would be written alone.
+func (tx *Tx) over() bool {
+	if tx.cn.again != wire.AgainFunction {
+		return false
+	}
+	tx.again = true
+	tx.release()
+	return true
+}
+
+// errEnded says a session was ended by what its node said beside an answer.
+var errEnded = errors.New("its session was ended")
+
+// lose ends a transaction whose connection is lost before its commit was sent: the server
+// ends what a session had open when the session ends, and nothing of it was written. In a
+// cluster the function may run again, at another node, where the session itself was lost: not
+// where the function's own context ended the request, and not where what the node sent was no
+// answer.
+func (tx *Tx) lose(err error) {
+	lost := errors.Is(err, errUnsent) || errors.Is(err, errUnanswered) || errors.Is(err, errEnded)
+	if lost && tx.db.client.clustered() && !errors.Is(err, ErrProtocol) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		tx.again = true
+	}
+	tx.release()
+}
+
+// gone is lose, and the error the program is given for it.
+func (tx *Tx) gone(err error) error {
+	tx.lose(err)
+	return fmt.Errorf("%w: the transaction is lost with it: %w", ErrConnection, unwrapped(err))
 }
 
 // release gives the connection of the transaction back: the transaction is over.
@@ -311,6 +403,15 @@ func (tx *Tx) end(ctx context.Context, op wire.Op) error {
 		}
 		return nil
 	}
+	if cn.broken {
+		// The session was ended by what the node said beside an earlier answer: nothing is
+		// sent on it, neither a commit nor a rollback, and it ends with its transaction.
+		if op == wire.OpCommit {
+			return tx.gone(errEnded)
+		}
+		tx.lose(errEnded)
+		return nil
+	}
 	cn.begin(tx.db.name).Op = op
 	if op == wire.OpRollback {
 		// A rollback is not to wait on a context that may be over already: it is what a program
@@ -321,16 +422,33 @@ func (tx *Tx) end(ctx context.Context, op wire.Op) error {
 		defer cancel()
 	}
 	err := cn.exchange(ctx)
+	// A node of a cluster judges what the client was told before it serves a request, a
+	// commit as well: refused there, nothing was done, and the session still stands in its
+	// transaction.
+	undone := false
+	if op == wire.OpCommit && err != nil {
+		switch cn.refused {
+		case wire.CodeNotFresh, wire.CodeNoMajority:
+			// The node is behind or cut off: the function may run again, at another node.
+			undone, tx.again = true, true
+			tx.db.client.setAside(cn.at)
+		case wire.CodePositionUnknown, wire.CodePositionLost:
+			undone = true
+		}
+		if cn.again == wire.AgainFunction {
+			tx.again = true
+		}
+	}
 	if err != nil && op == wire.OpRollback && !cn.broken {
 		// A rollback that was not answered "done", for whatever reason: nobody said that
 		// the transaction is over, and the connection does not go back to the pool with it.
 		// The server rolls back what a session that ends had open.
 		cn.close()
 	}
-	if err != nil && !cn.broken && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || stopped(err)) {
+	if err != nil && !cn.broken && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || stopped(err) || undone) {
 		// The program's context ended, perhaps before the request left, or the server
-		// stopped the commit with nothing done: the session may still be in the transaction,
-		// and its connection must not go back to the pool that way. A rollback settles it; a
+		// stopped or refused the commit with nothing done: the session may still be in the
+		// transaction, and its connection must not go back to the pool that way. A rollback settles it; a
 		// session that is in no transaction takes it as nothing.
 		cn.begin(tx.db.name).Op = wire.OpRollback
 		settled, cancel := context.WithTimeout(context.WithoutCancel(ctx), settle)

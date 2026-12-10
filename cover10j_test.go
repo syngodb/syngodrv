@@ -163,7 +163,7 @@ func cover10jClient(t *testing.T, s *cover10jServer, options ...Option) *Client 
 func cover10jPool(c *Client) (idle, taken int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.idle), len(c.slots)
+	return len(c.places[0].idle), len(c.slots)
 }
 
 // A password that was put in an address is not repeated by the error that refuses the address.

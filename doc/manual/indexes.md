@@ -17,6 +17,12 @@ at every start. An index is built while the database goes on being read and writ
 stops waiting and the build goes on in the server. A build also goes on when the program
 leaves, and when the server is started again.
 
+A build writes, and counts as a writer for a transaction that is open meanwhile: one that
+counted the collection can lose to it, as it would to another program. `Update` runs its function
+again by itself; a `Commit` by hand returns `syngo.ErrConflict`. It is so on a server and in a
+cluster alike; a cluster builds an index in steps beside its requests, so a transaction of several
+requests meets it more often there.
+
 Declaring an index is a writer's (`syngodrv.Write`).
 
 ## What to declare

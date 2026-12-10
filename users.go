@@ -131,8 +131,7 @@ func (c *Client) newPassword(password string) {
 	c.mu.Lock()
 	c.cfg.password = password
 	c.epoch++
-	idle := c.idle
-	c.idle = nil
+	idle := c.waiting()
 	c.mu.Unlock()
 	for _, cn := range idle {
 		_ = cn.nc.Close()

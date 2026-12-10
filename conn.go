@@ -52,9 +52,11 @@ const (
 // has it has it alone, from the pool until it goes back.
 type conn struct {
 	client *Client
-	nc     net.Conn
-	in     *wire.Reader
-	out    []byte
+	// at is the place the connection is to: the node of a cluster, or the server.
+	at  *place
+	nc  net.Conn
+	in  *wire.Reader
+	out []byte
 	// req is the request being sent and resp the answer to it: both are used again for the next.
 	req  wire.Request
 	resp wire.Response
@@ -101,6 +103,15 @@ type conn struct {
 	// held says a transaction holds the connection: what is asked on it can be asked on no
 	// other.
 	held bool
+	// later says the node told, on this connection, of a later list of nodes than the client
+	// holds: it is asked for on this connection, which is the one that surely has it.
+	later bool
+	// unseen says what is sent is the client's own asking, and is not counted as the program's.
+	unseen bool
+	// refused is the code of the error the node answered the last exchange with, and again
+	// what it said may be done again after it; both zero when the exchange brought no error
+	// of the node's: an answer that never came says nothing.
+	refused, again uint32
 }
 
 // keepOut is the most memory a connection holds on to for its requests once they are small
@@ -123,17 +134,25 @@ func (e notYet) Unwrap() error { return e.error }
 // off is sent again in the same way (see roundTrip), and a program that opens many
 // connections at once, or shares its address with one that guesses passwords, is not failed
 // for it. A name or a password that is wrong is refused at once, as before.
-func (c *Client) dial(ctx context.Context) (*conn, error) {
+func (c *Client) dialAt(ctx context.Context, p *place) (*conn, error) {
 	// Without a time of its own, the caller is given the moment a connection is given to
 	// reach its welcome.
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, welcomeBy)
 		defer cancel()
 	}
 	wait := 50 * time.Millisecond
+	// A node that says an entry the hello showed was lost has the client let it go and log
+	// in again without it, which the welcome then gives another for.
+	lostOnce := false
 	for {
-		cn, err := c.dialOnce(ctx)
+		cn, err := c.dialOnce(ctx, p)
+		var said *ServerError
+		if !lostOnce && errors.As(err, &said) && said.Code == wire.CodePositionLost {
+			lostOnce = true
+			continue
+		}
 		var later notYet
 		if !errors.As(err, &later) {
 			return cn, err
@@ -151,18 +170,24 @@ func (c *Client) dial(ctx context.Context) (*conn, error) {
 }
 
 // dialOnce makes a connection and logs in, once.
-func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
+func (c *Client) dialOnce(ctx context.Context, p *place) (*conn, error) {
 	var nc net.Conn
 	var err error
+	c.mu.Lock()
+	where := p.addr
+	c.mu.Unlock()
+	began := time.Now()
 	if c.cfg.dial != nil {
 		nc, err = c.cfg.dial(ctx)
 	} else {
 		var d net.Dialer
-		nc, err = d.DialContext(ctx, c.addr.network, c.addr.address)
+		nc, err = d.DialContext(ctx, where.network, where.address)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrConnection, err)
 	}
+	// Making the connection is one round trip to the node: a measure of how near it is.
+	reached := time.Since(began)
 	// Everything up to the welcome has the time the program's context leaves it, and no more
 	// than a moment when the context sets no limit.
 	limit := time.Now().Add(welcomeBy)
@@ -181,20 +206,35 @@ func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 		}
 	}()
 	if c.tls != nil {
-		t := tls.Client(nc, c.tls)
+		rules := c.tls
+		if !c.named && rules.ServerName != where.host {
+			// The certificate is checked for the node that is dialled.
+			rules = rules.Clone()
+			rules.ServerName = where.host
+		}
+		t := tls.Client(nc, rules)
 		if err := t.HandshakeContext(ctx); err != nil {
 			_ = nc.Close()
 			return nil, fmt.Errorf("%w: %w", ErrConnection, err)
 		}
 		nc = t
 	}
-	cn := &conn{client: c, nc: nc, in: wire.NewReader(nc), fresh: true}
+	cn := &conn{client: c, at: p, nc: nc, in: wire.NewReader(nc), fresh: true}
 	// The documents of an answer are copied before the connection reads anything else.
 	cn.resp.AliasIDs = true
 	user, password, has, epoch := c.login()
 	cn.epoch = epoch
 	hello := wire.Hello{ProtocolMin: protocol, ProtocolMax: protocol, Driver: "syngodrv " + Version, Program: c.cfg.program,
 		HasPassword: has, User: user, Password: password}
+	// What a cluster reads, and a Server passes over: the versions of the position's form
+	// this driver reads, which is also how a node knows a driver that knows clusters; the
+	// entries held for the cluster's own group; the cluster and the generation held to.
+	hello.Versions, hello.Position = string([]byte{positionVersion}), string(c.pos.forHello())
+	c.mu.Lock()
+	if c.cl.met {
+		hello.Cluster, hello.Generation = string(c.cl.id), string(c.cl.generation)
+	}
+	c.mu.Unlock()
 	if has {
 		hello.Ticket = c.shown(epoch)
 	}
@@ -230,7 +270,6 @@ func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 		if most = max(most, wire.MaxFrame); cn.welcome.MaxMessage > most {
 			cn.welcome.MaxMessage, cn.own = most, true
 		}
-		c.ticketed(cn.welcome.Ticket, epoch)
 	case wire.KindResponse:
 		_ = nc.Close()
 		if !cn.resp.Decode(payload) || cn.resp.Result != wire.ResultError {
@@ -238,6 +277,15 @@ func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 		}
 		if cn.resp.Error.Code == wire.CodeBusy {
 			return nil, notYet{errorOf(&cn.resp.Error)}
+		}
+		if cn.resp.Error.Code == wire.CodePositionLost {
+			c.pos.lost(cn.resp.Error.Lost.Position)
+		}
+		if cn.resp.Draining {
+			// Beside its refusal the node says that it takes no new session.
+			c.mu.Lock()
+			p.leaving = true
+			c.mu.Unlock()
 		}
 		return nil, errorOf(&cn.resp.Error)
 	default:
@@ -252,14 +300,25 @@ func (c *Client) dialOnce(ctx context.Context) (*conn, error) {
 		return nil, fmt.Errorf("%w: %w", ErrConnection, context.Cause(ctx))
 	}
 	_ = nc.SetDeadline(time.Time{})
+	// Of a welcome of another cluster the client takes nothing: not its ticket, not its
+	// bounds, not a measure of the way to it.
+	if err := c.welcomed(cn); err != nil {
+		_ = nc.Close()
+		return nil, err
+	}
+	c.ticketed(cn.welcome.Ticket, epoch)
 	cn.in.Limits(int(cn.welcome.MaxFrame), int(cn.welcome.MaxMessage))
 	c.message.Store(cn.welcome.MaxMessage)
+	c.mu.Lock()
+	p.measured(reached)
+	c.mu.Unlock()
 	return cn, nil
 }
 
 // begin empties the request of the connection for the caller to fill.
 func (cn *conn) begin(database string) *wire.Request {
 	cn.req.Timeout, cn.req.Database, cn.req.Needs, cn.req.Op = 0, database, 0, 0
+	cn.req.Position, cn.req.WillDo = nil, 0
 	cn.pulls, cn.most = pullsNothing, -1
 	return &cn.req
 }
@@ -432,6 +491,7 @@ func (cn *conn) exchange(ctx context.Context) error {
 
 // exchanged is exchange, with the request still in req afterwards.
 func (cn *conn) exchanged(ctx context.Context) error {
+	cn.refused, cn.again = 0, 0
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -446,6 +506,8 @@ func (cn *conn) exchanged(ctx context.Context) error {
 			}
 			return err
 		}
+		// What a node of a cluster says beside its answer, an error as well as any other.
+		cn.client.told(cn)
 		if cn.resp.Result != wire.ResultError {
 			if !cn.req.Answers(cn.resp.Result) {
 				// An answer of another kind than what was asked: the driver does not take it
@@ -488,6 +550,7 @@ func (cn *conn) exchanged(ctx context.Context) error {
 		case wire.CodeProtocol:
 			cn.broken = true
 		}
+		cn.refused, cn.again = e.Code, e.Again
 		return errorOf(e)
 	}
 }
@@ -500,6 +563,11 @@ func (cn *conn) once(ctx context.Context) error {
 			return context.DeadlineExceeded
 		}
 		cn.req.Timeout = uint32(min(left/time.Millisecond+1, 1<<31))
+	}
+	// Everything the client was told of a cluster's order goes with every request.
+	cn.req.Position = cn.client.pos.bytes()
+	if !cn.unseen {
+		cn.client.sent.Add(1)
 	}
 	cn.out = cn.req.Append(wire.Begin(cn.out))
 	if uint64(len(cn.out)-wire.HeaderSize) > cn.welcome.MaxMessage {
@@ -567,6 +635,7 @@ func (cn *conn) once(ctx context.Context) error {
 			// that did not take it: part of it may have left.
 			return fmt.Errorf("%w: %w", errUnanswered, ctxErr)
 		}
+		cn.client.down(cn.at)
 		return fmt.Errorf("%w: %w", errUnsent, err)
 	}
 	var kind byte
@@ -604,8 +673,12 @@ func (cn *conn) once(ctx context.Context) error {
 	case err != nil:
 		cn.broken = true
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			// The node answered nothing: not the request, and not, in the moment it was
+			// given, the program's word to stop it.
+			cn.client.doubt(cn.at)
 			return fmt.Errorf("%w: %w", errUnanswered, ctxErr)
 		}
+		cn.client.down(cn.at)
 		return fmt.Errorf("%w: %w", errUnanswered, err)
 	case kind != wire.KindResponse || !cn.resp.Decode(payload) || cn.resp.Result == 0:
 		cn.broken = true

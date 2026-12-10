@@ -134,6 +134,11 @@ _, err = sessions.Put(ctx, session, syngo.ExpireAt(midnight))
 From the moment it expires a document is gone: for every read, every question, every count, and
 for the unique values it held. The server removes it from disk shortly after.
 
+That removal counts as a write for a transaction that is open: one that read the document, counted
+its collection or looked for it loses to the removal as it would to another writer. `Update` runs
+its function again by itself; a `Commit` by hand returns `syngo.ErrConflict`. It is so on a
+server and in a cluster alike.
+
 The time is counted by the clock of the server, not by the program's.
 
 The expiry is part of each write. `Put`, `Insert` and `Replace` without the option store a
