@@ -132,6 +132,7 @@ Every other error is the one a server gives, and means the same.
 | the pace a user is held to is one | each node counts for itself |
 | an address waits after failed logins | each node counts for itself, so an address gets a few attempts more |
 | a write the program's deadline overtakes was not done | it may have been ordered already: its error is then `syngo.ErrOutcomeUnknown` |
+| `EnsureIndex` returns when the index is ready | for an index that is not unique it returns once the index is declared: each node builds it beside its work, and a node that has not finished answers without it, slower and right. A unique index is promised when `EnsureIndex` returns, as on a server |
 | any name for a collection | a name that begins with `syngo.` is the cluster's own, and is refused |
 
 ## Not in the preview
