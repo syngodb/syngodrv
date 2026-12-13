@@ -650,6 +650,22 @@ func (c *Client) reach(ctx context.Context, p *place, another bool) (cn *conn, e
 	return nil, err, theirs
 }
 
+// leaves says a place said that it drains while another, not tried for the request, serves:
+// a node that drains is asked nothing new while another serves.
+func (c *Client) leaves(tried map[*place]bool, p *place) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !p.leaving {
+		return false
+	}
+	for _, o := range c.places {
+		if o != p && !tried[o] && o.usable() {
+			return true
+		}
+	}
+	return false
+}
+
 // another says a place is left, beside the one about to be asked, that was not tried for the
 // request and could serve as well: beside a place that serves, one that serves; beside a
 // place that was set aside or is leaving, any.

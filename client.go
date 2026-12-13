@@ -564,6 +564,13 @@ func (c *Client) from(ctx context.Context, tried map[*place]bool, made bool) (*c
 		}
 		cn, err, how := c.reach(ctx, p, c.another(tried, p))
 		if err == nil {
+			if c.leaves(tried, p) {
+				// Its welcome said that the node drains, and another place serves: the
+				// session is ended, and the other is asked. The place is not counted as
+				// tried: it is asked again when the other does not answer.
+				cn.close()
+				continue
+			}
 			return cn, nil
 		}
 		switch how {

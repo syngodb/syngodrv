@@ -470,6 +470,47 @@ func TestTheClientLeavesANodeThatDrains(t *testing.T) {
 	if doc, err := cd.Database("data").Collection("things").Get(short(t), "x"); err != nil || !strings.Contains(string(doc.JSON()), `"by":"b"`) {
 		t.Fatalf("a read after a welcome that said the node drains: %v, %v", doc, err)
 	}
+	// A node that drains without having said so to this client, and cuts its sessions: the
+	// client learns it from the welcome of the session it makes next, ends that session, and
+	// writes at the other. With no other that serves, it stays at the node that drains.
+	er := cluster3(t, "a", "b")
+	a = er.nodes["a"]
+	ce, err := er.client(nil, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	things := ce.Database("data").Collection("things")
+	if _, err := things.Put(short(t), map[string]any{"_id": "a"}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := a.seen(wire.OpPut)
+	a.script(func(*wire.Hello) (wire.Welcome, *wire.Error) {
+		w := er.welcome(a)
+		w.Draining = true
+		return w, nil
+	}, nil)
+	a.hangUp()
+	// A session that waited no longer than this is trusted with a write, and one that ended
+	// under a write tells nothing of the write: the client waits, as a program between two
+	// requests does.
+	time.Sleep(trusted + 100*time.Millisecond)
+	if _, err := things.Put(short(t), map[string]any{"_id": "b"}); err != nil {
+		t.Fatalf("a write after the node that drains cut its sessions: %v", err)
+	}
+	if after, _ := a.seen(wire.OpPut); after != before {
+		t.Fatalf("the node that drains was sent %d writes after it said so in a welcome", after-before)
+	}
+	if count, _ := er.nodes["b"].seen(wire.OpPut); count != 1 {
+		t.Fatalf("the other node was sent %d writes", count)
+	}
+	er.nodes["b"].stop()
+	time.Sleep(trusted + 100*time.Millisecond)
+	if _, err := things.Put(short(t), map[string]any{"_id": "c"}); err != nil {
+		t.Fatalf("a write when only the node that drains is left: %v", err)
+	}
+	if after, _ := a.seen(wire.OpPut); after != before+1 {
+		t.Fatalf("the node that drains, the only one left, was sent %d writes", after-before)
+	}
 }
 
 // Stale and partial reads are views of a database handle (question 4 of Scale's d6_notes.md):
