@@ -150,6 +150,11 @@ func (db *DB) Update(ctx context.Context, fn func(tx *Tx) error) error {
 	}()
 	for attempt := 1; ; attempt++ {
 		tx, err := db.beginOn(ctx, kept, false, attempt > 1 && kept != nil)
+		if err != nil && kept != nil && elsewhere(err, true) {
+			// The node of a cluster that has the kept connection takes no transaction any more, as
+			// one that stops: the attempt begins as the first did, wherever a node takes it.
+			tx, err = db.beginOn(ctx, nil, false, false)
+		}
 		kept = nil
 		if err != nil {
 			return err

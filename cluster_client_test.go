@@ -180,6 +180,37 @@ func TestTheClientGoesElsewhereWhenANodeSaysSo(t *testing.T) {
 		if now, _ := cr.nodes["a"].seen(wire.OpGet); now != gets {
 			t.Fatalf("code %d: the node that sent the client away was asked first again", code)
 		}
+		// A backup and an export only read: asked of another node too, from the node that
+		// refuses them, which is asked first. ServedBy names the node that served them.
+		for _, name := range []string{"b", "c"} {
+			cr.nodes[name].script(nil, func(req *wire.Request, resp *wire.Response) {
+				if req.Op == wire.OpBackup || req.Op == wire.OpExport {
+					*resp = wire.Response{Result: wire.ResultStream, Stream: wire.Stream{Data: []byte("by " + name)}}
+				}
+			})
+		}
+		for i, op := range []wire.Op{wire.OpBackup, wire.OpExport} {
+			c.mu.Lock()
+			for _, p := range c.places {
+				if p.aside = false; p.name == "a" {
+					c.cl.preferred = p
+				}
+			}
+			c.mu.Unlock()
+			var got bytes.Buffer
+			down := c.Backup
+			if op == wire.OpExport {
+				down = c.Export
+			}
+			by := "nobody"
+			err := down(short(t), "data", &got, ServedBy(&by))
+			if refusedAt, _ := cr.nodes["a"].seen(op); err != nil || refusedAt != 1 || !strings.HasPrefix(got.String(), "by ") {
+				t.Fatalf("code %d: stream %d a node sent away, asked there %d times: %q, %v", code, i, refusedAt, got.String(), err)
+			}
+			if got.String() != "by "+by {
+				t.Fatalf("code %d: stream %d was served by %q, and ServedBy says %q", code, i, got.String(), by)
+			}
+		}
 		// A write: sent again elsewhere only where the node said it may be.
 		for _, n := range cr.nodes {
 			n.script(nil, refuse(0))
@@ -610,6 +641,41 @@ func TestAnUpdateRunsAgainWhenANodeSaysItsFunctionMay(t *testing.T) {
 		if runs != c.runs || !errors.Is(err, c.is) || (c.is == nil && err != nil) {
 			t.Errorf("%s: the function ran %d times, and Update returned %v", what, runs, err)
 		}
+	}
+}
+
+// An attempt that lost to another begins again on its connection. Where the node there takes no
+// transaction any more, as one that stops, it begins anew as a first one does, at another node,
+// and does not say that it runs again what another ran.
+func TestAnUpdateThatLostBeginsAtAnotherNodeWhereItsOwnTakesNone(t *testing.T) {
+	cr := cluster3(t, "a", "b")
+	cl, err := cr.client(nil, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stops := false
+	cr.nodes["a"].script(nil, func(req *wire.Request, resp *wire.Response) {
+		switch {
+		case req.Op == wire.OpCommit:
+			stops = true
+			*resp = wire.Response{Result: wire.ResultError, Error: wire.Error{Code: wire.CodeConflict, Message: "lost"}}
+		case req.Op == wire.OpBegin && stops:
+			*resp = wire.Response{Result: wire.ResultError, Error: wire.Error{Code: wire.CodeNotFresh, Message: "this node stops"}}
+		}
+	})
+	runs, again := 0, false
+	cr.nodes["b"].script(nil, func(req *wire.Request, _ *wire.Response) {
+		again = again || req.Op == wire.OpBegin && req.Again
+	})
+	if err := cl.Database("data").Update(short(t), func(tx *Tx) error {
+		runs++
+		_, err := tx.Collection("things").Put(short(t), map[string]any{"_id": "a"})
+		return err
+	}); err != nil || runs != 2 || again {
+		t.Fatalf("the function ran %d times, told again at the other node %v, and Update returned %v", runs, again, err)
+	}
+	if n, _ := cr.nodes["b"].seen(wire.OpCommit); n != 1 {
+		t.Fatalf("the other node committed %d times", n)
 	}
 }
 

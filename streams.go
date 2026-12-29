@@ -31,23 +31,40 @@ var (
 // partSize is how many bytes of an upload travel in one request.
 const partSize = 256 << 10
 
+// DownloadOption says what a backup or an export tells beside what it writes.
+type DownloadOption func(*downloading)
+
+type downloading struct{ servedBy *string }
+
+// ServedBy has the name of the node that served a backup or an export written in name, once the
+// server began to send it: a node of a cluster by its name in the list of nodes, whichever of
+// the cluster's nodes the client asked; nothing for a server, which has no name. Provisional:
+// SyngoDB Scale's first release may still change it.
+func ServedBy(name *string) DownloadOption {
+	return func(d *downloading) { d.servedBy = name }
+}
+
 // Backup writes the database of that name to w as a backup, which Restore reads back: the
 // database as it was when the server took the request, whatever is written to it meanwhile.
 // The backup of a server that is encrypted is encrypted with that server's passphrase. Every
 // user may ask it: a backup holds nothing a reader cannot read.
-func (c *Client) Backup(ctx context.Context, database string, w io.Writer) error {
-	return c.download(ctx, database, wire.OpBackup, w)
+func (c *Client) Backup(ctx context.Context, database string, w io.Writer, options ...DownloadOption) error {
+	return c.download(ctx, database, wire.OpBackup, w, options)
 }
 
 // Export writes the database of that name to w as lines of JSON, which Import reads back: for
 // each collection the declarations of its indexes, then its documents. Every user may ask it.
-func (c *Client) Export(ctx context.Context, database string, w io.Writer) error {
-	return c.download(ctx, database, wire.OpExport, w)
+func (c *Client) Export(ctx context.Context, database string, w io.Writer, options ...DownloadOption) error {
+	return c.download(ctx, database, wire.OpExport, w, options)
 }
 
 // download pulls a stream of the server, a part at a time, on one connection, and writes each
 // part to w before it asks for the next: the server goes no faster than w takes.
-func (c *Client) download(ctx context.Context, database string, op wire.Op, w io.Writer) error {
+func (c *Client) download(ctx context.Context, database string, op wire.Op, w io.Writer, options []DownloadOption) error {
+	var d downloading
+	for _, o := range options {
+		o(&d)
+	}
 	if err := c.changing.pass(ctx); err != nil {
 		return err
 	}
@@ -65,6 +82,19 @@ func (c *Client) download(ctx context.Context, database string, op wire.Op, w io
 		// A connection that died in the pool: nothing was changed, and it is asked again.
 		if cn, err = c.again(ctx, cn); err != nil {
 			return err
+		}
+		err = send()
+	}
+	// A stream only reads: a node of a cluster that is behind, or cut off from most of it,
+	// sends it to another node, each asked once, as any read.
+	for tried := map[*place]bool{}; elsewhere(err, true) && !cn.held; {
+		tried[cn.at] = true
+		if !c.more(tried) {
+			break
+		}
+		var moved error
+		if cn, moved = c.other(ctx, cn, tried); moved != nil {
+			return lost(err, true)
 		}
 		err = send()
 	}
@@ -95,6 +125,10 @@ func (c *Client) download(ctx context.Context, database string, op wire.Op, w io
 			cn.broken = true
 			c.give(cn)
 			return fmt.Errorf("%w: the server answered a stream with something else", ErrProtocol)
+		}
+		if d.servedBy != nil && cursor == 0 {
+			// The stream began on this connection, and goes on there to its end.
+			*d.servedBy = cn.welcome.NodeName
 		}
 		cursor = cn.resp.Stream.Cursor
 		if _, werr := w.Write(cn.resp.Stream.Data); werr != nil {

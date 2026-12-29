@@ -119,6 +119,11 @@ to it meanwhile. It is written to any `io.Writer`, a part at a time, so its size
 matter. Every user may ask it: a backup holds nothing a reader cannot read. The backup of a
 server that is encrypted is encrypted with that server's passphrase.
 
+At a cluster, the backup is taken at one of its nodes, and sealed by that node's passphrase.
+`syngodrv.ServedBy(&name)`, given to `Backup` or to `Export`, writes in `name` the node that
+served it, by its name in the list of nodes; nothing for a server. Provisional: SyngoDB Scale's
+first release may still change it.
+
 **A restore** makes the backup the database of that name, all or nothing. The backup is built
 beside the databases of the server while it is sent, and is given the name in one step once it
 is whole. When `Restore` fails, nothing is changed. It is an administrator's.
@@ -188,6 +193,10 @@ user may ask it.
 **An import** adds what an export holds to the database of that name: the indexes are declared
 and the documents stored, each as `Put` would store it. The database must be there. Adding to
 a database is a writer's.
+
+At a cluster, a collection is made by its first document or its first index: one the export
+names with neither is not made, where a server makes it empty. An import as a new database
+keeps it.
 
 The report says what was done:
 

@@ -9,9 +9,6 @@ A cluster of SyngoDB Scale is several machines that hold the same databases. It 
 protocol of SyngoDB Server, so a program written for a server runs against a cluster with its
 address changed and nothing else: the same calls, the same errors, the same transactions.
 
-SyngoDB Scale is in preview. What this page says holds for the preview, and the list at its end
-says what the preview does not do yet.
-
 ## One address is enough
 
 A program names one node, or several:
@@ -66,7 +63,7 @@ doc, err = orders.Collection("items").Get(ctx, id)    // fresh, as always
 | --- | --- |
 | `db` | are fresh |
 | `db.Stale()` | are answered by the node at once, from what it holds, as long as that is young enough. They still hold everything this program wrote itself: the driver sees to that |
-| `db.Partial()` | say that a part of the answer will do where the whole cannot be given. In the preview every answer is whole |
+| `db.Partial()` | say that a part of the answer will do where the whole cannot be given. In this release every answer is whole |
 
 The handles cost nothing and send nothing: make them where they are needed. Writes, and
 transactions that write, are the same through any of them. A server always answers fresh and
@@ -130,12 +127,7 @@ Every other error is the one a server gives, and means the same.
 | --- | --- |
 | a change of a user holds at once | it holds at every node as fast as that node hears of it, which is at once for the program that made the change |
 | the pace a user is held to is one | each node counts for itself |
-| an address waits after failed logins | each node counts for itself, so an address gets a few attempts more |
+| an address waits after failed logins | the nodes tell each other, so an address gains a few attempts at the most by trying at several |
 | a write the program's deadline overtakes was not done | it may have been ordered already: its error is then `syngo.ErrOutcomeUnknown` |
 | `EnsureIndex` returns when the index is ready | for an index that is not unique it returns once the index is declared: each node builds it beside its work, and a node that has not finished answers without it, slower and right. A unique index is promised when `EnsureIndex` returns, as on a server |
 | any name for a collection | a name that begins with `syngo.` is the cluster's own, and is refused |
-
-## Not in the preview
-
-Backups, restores, exports and imports through a cluster; identities by certificate; site
-addresses; draining a node. They come with the release.
